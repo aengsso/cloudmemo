@@ -406,19 +406,18 @@
   }
 
   // ---------- text helpers ----------
-  function title(body) {
-    let photo = false;
-    for (const line of plain(body).split("\n")) {
-      const t = line.replace(BOX_RE, "").trim();
-      if (t && !t.replace(/📷|\s/g, "")) { photo = true; continue; } // a line of photos only
-      if (t) return t;
-    }
-    return photo ? "📷 사진" : "제목 없음";
-  }
-  function snippet(body) {
+  // The first line with words is the title (photo-only lines are passed over); the other lines are
+  // the preview, so the title's line never shows up in both.
+  function titleAndRest(body) {
     const lines = plain(body).split("\n").map((l) => l.trim()).filter(Boolean);
-    return lines.slice(1).join(" ").slice(0, 120) || "추가 텍스트 없음";
+    const words = (l) => l.replace(BOX_RE, "").trim();
+    const photos = (l) => !!words(l) && !words(l).replace(/📷|\s/g, "");
+    const at = lines.findIndex((l) => words(l) && !photos(l));
+    if (at >= 0) return { title: words(lines[at]), rest: lines.filter((l, i) => i !== at) };
+    return { title: lines.some(photos) ? "📷 사진" : "제목 없음", rest: lines.filter((l) => !photos(l)) };
   }
+  function title(body) { return titleAndRest(body).title; }
+  function snippet(body) { return titleAndRest(body).rest.join(" ").slice(0, 120) || "추가 텍스트 없음"; }
   function progress(body) {
     let done = 0, all = 0;
     for (const line of plain(body).split("\n")) {
