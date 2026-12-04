@@ -931,3 +931,53 @@ section[data-h="tips"] .tips { margin-top: 0; }
   box-shadow: inset 3px 0 0 var(--accent), 0 1px 3px color-mix(in srgb, var(--text) 10%, transparent);
 }
 #list li.active .s em { background: var(--sel); }
+
+/* ---- 손글씨: full-screen page editor (window.KeepsakeInk in app.js). Above the menu, below the
+   ask dialog (its "close without saving?" question). The paper stays white in dark mode. ---- */
+.ink {
+  position: fixed; inset: 0; z-index: 55; display: flex; flex-direction: column;
+  background: var(--bg); color: var(--text);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+.ink-bar {
+  flex: none; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.ink-grp { display: inline-flex; align-items: center; gap: 2px; padding: 0 4px; border-left: 1px solid var(--line); }
+.ink-grp:first-of-type { border-left: 0; }
+.ink-gap { width: 8px; }
+.ink-b, .ink-txt, .ink-sw, .ink-sz {
+  flex: none; height: 38px; min-width: 38px; border-radius: 9px; color: var(--text);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.ink-txt { padding: 0 10px; font-size: 15px; }
+.ink-txt.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; margin-left: auto; }
+.ink-b svg { opacity: .8; }
+.ink-b.on, .ink-txt.on { background: var(--sel); color: var(--accent); }
+.ink-b.on svg { opacity: 1; }
+.ink-b:disabled { opacity: .35; }
+@media (hover: hover) { .ink-b:hover:not(:disabled), .ink-txt:not(.primary):hover, .ink-sw:hover, .ink-sz:hover { background: var(--sel); } }
+.ink-sw::before {
+  content: ""; width: 22px; height: 22px; border-radius: 50%; background: var(--c);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 30%, transparent) inset;
+}
+.ink-sw.on::before { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent); }
+.ink-sz i { display: block; width: var(--d); height: var(--d); border-radius: 50%; background: currentColor; opacity: .55; }
+.ink-sz.on { background: var(--sel); }
+.ink-sz.on i { opacity: 1; color: var(--accent); }
+.ink-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--side); }
+.ink-stage canvas { position: absolute; left: 0; top: 0; touch-action: none; }
+.ink-hint {
+  position: absolute; left: 50%; bottom: calc(10px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+  max-width: calc(100% - 24px); padding: 5px 12px; border-radius: 999px; pointer-events: none;
+  background: color-mix(in srgb, var(--panel) 88%, transparent); color: var(--muted); font-size: 13px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+#editor img[data-ink] { box-shadow: 0 0 0 1px var(--line); border-radius: 6px; }
+@media (max-width: 700px) {
+  .ink-bar { gap: 2px; padding: 6px 8px; }
+  .ink-grp { padding: 0 2px; }
+  .ink-b, .ink-txt, .ink-sw, .ink-sz { height: 36px; min-width: 34px; }
+  .ink-txt { padding: 0 8px; }
+}

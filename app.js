@@ -19,6 +19,7 @@
   // so they read the same in the Drive files.
   const OPEN = "☐", DONE = "☑";
   const BOX_RE = /^[☐☑] ?/;
+  const INK_MARK = "✍"; // a handwriting page in the plain text (a photo is 📷)
 
   // A memo with formatting is stored as HTML after this marker; a plain memo stays plain
   // text (same rule as remote.go / api-web.js).
@@ -75,7 +76,7 @@
           const parts = c.nodeValue.split("\n");
           parts.forEach((p, i) => { if (i) { lines.push(cur ?? ""); cur = null; } if (p || i) cur = (cur ?? "") + p; });
         } else if (c.nodeName === "BR") { lines.push(cur ?? ""); cur = null; }
-        else if (c.nodeName === "IMG") cur = (cur ?? "") + "📷"; // same mark as remote.go
+        else if (c.nodeName === "IMG") cur = (cur ?? "") + (c.hasAttribute("data-ink") ? INK_MARK : "📷"); // 📷: same mark as remote.go
         else if (c.nodeType === 1 && c.hasAttribute("data-wx")) continue; // weather chip: not text
         else if (c.nodeName === "HR") { end(); lines.push("―――"); }
         else if (BLOCK.has(c.nodeName)) { end(); walk(c); end(); }
@@ -195,7 +196,8 @@
         el.setAttribute("data-img", id);
         if (n.getAttribute("data-rep") === "1") el.setAttribute("data-rep", "1"); // the day's cover photo
         for (const a of ["data-fx", "data-fy"]) { const v = n.getAttribute(a); if (/^(0(\.\d{1,3})?|1(\.0{1,3})?)$/.test(v || "")) el.setAttribute(a, v); } // "중심" (0..1)
-        el.alt = "사진";
+        if (n.getAttribute("data-ink") === "1") el.setAttribute("data-ink", "1"); // a handwriting page (editable again)
+        el.alt = el.hasAttribute("data-ink") ? "손글씨" : "사진";
         dst.appendChild(el);
         continue;
       }
@@ -411,10 +413,11 @@
   function titleAndRest(body) {
     const lines = plain(body).split("\n").map((l) => l.trim()).filter(Boolean);
     const words = (l) => l.replace(BOX_RE, "").trim();
-    const photos = (l) => !!words(l) && !words(l).replace(/📷|\s/g, "");
+    const photos = (l) => !!words(l) && !words(l).replace(/📷|✍|\s/g, "");
     const at = lines.findIndex((l) => words(l) && !photos(l));
     if (at >= 0) return { title: words(lines[at]), rest: lines.filter((l, i) => i !== at) };
-    return { title: lines.some(photos) ? "📷 사진" : "제목 없음", rest: lines.filter((l) => !photos(l)) };
+    const pics = lines.filter(photos).join("");
+    return { title: !pics ? "제목 없음" : pics.includes("📷") ? "📷 사진" : "✍️ 손글씨", rest: lines.filter((l) => !photos(l)) };
   }
   function title(body) { return titleAndRest(body).title; }
   function snippet(body) { return titleAndRest(body).rest.join(" ").slice(0, 120) || "추가 텍스트 없음"; }
@@ -1306,7 +1309,7 @@
     if (!body || !isHTML(body)) return null;
     const tpl = document.createElement("template");
     tpl.innerHTML = body.slice(HTML_MARKER.length);
-    const img = tpl.content.querySelector('img[data-rep="1"]') || tpl.content.querySelector("img[data-img]");
+    const img = tpl.content.querySelector('img[data-rep="1"]') || tpl.content.querySelector("img[data-img]:not([data-ink])");
     const id = img && img.getAttribute("data-img");
     if (!id || !IMG_ID.test(id)) return null;
     const fx = parseFloat(img.getAttribute("data-fx")), fy = parseFloat(img.getAttribute("data-fy"));
@@ -3418,17 +3421,23 @@
       if (lock) lockedPhotos.add(id);
       const img = Object.assign(document.createElement("img"), { alt: "사진", src: url });
       img.dataset.img = id;
-      // An empty line takes the photo; otherwise it goes on its own line below.
-      if (line && line.nodeName === "DIV" && !line.textContent.trim() && !line.querySelector("img,hr")) line.replaceChildren(img);
-      else {
-        const div = document.createElement("div");
-        div.appendChild(img);
-        if (line) line.after(div); else editor.appendChild(div);
-        line = div;
-      }
+      line = placePic(img, line);
     }
     if (!line) return;
-    let next = line.nextElementSibling; // keep typing right below the photos
+    caretBelow(line);
+    afterEdit();
+    flashMeta(files.length > 1 ? `사진 ${files.length}장을 넣었어` : "사진을 넣었어");
+  }
+  // An empty line takes the picture; otherwise it goes on its own line below. Returns its line.
+  function placePic(img, line) {
+    if (line && line.nodeName === "DIV" && !line.textContent.trim() && !line.querySelector("img,hr")) { line.replaceChildren(img); return line; }
+    const div = document.createElement("div");
+    div.appendChild(img);
+    if (line) line.after(div); else editor.appendChild(div);
+    return div;
+  }
+  function caretBelow(line) { // keep typing right below the pictures
+    let next = line.nextElementSibling;
     if (!next || next.nodeName !== "DIV" || next.textContent.trim() || next.querySelector("img,hr")) {
       next = document.createElement("div");
       next.appendChild(document.createElement("br"));
@@ -3436,8 +3445,60 @@
     }
     caretAt(next, 0);
     next.scrollIntoView({ block: "nearest" });
+  }
+
+  // ---------- 손글씨: the page editor is window.KeepsakeInk (end of this file) ----------
+  // The page is a PNG stored like a photo (<img data-img data-ink="1">), encrypted the same way in
+  // locked memos; editing saves a new picture under a new id (the old one is left for the cleanup).
+  const inkConfirm = (t, n) => askConfirm(t, n, { ok: "닫기", danger: true });
+  async function storePic(blob, lock) {
+    if (lock && !vault && !(await unlockVault())) throw new Error("잠금을 풀어야 저장할 수 있어");
+    const id = newPhotoId();
+    await api.putImage(id, lock ? await sealPhoto(blob) : blob);
+    const url = URL.createObjectURL(blob);
+    photoURL.set(id, Promise.resolve(url));
+    if (lock) lockedPhotos.add(id);
+    return { id, url };
+  }
+  async function insertInk() {
+    const why = photoBlocked();
+    if (why) { askAlert("손글씨를 넣을 수 없어", why); return; }
+    const memoId = currentId, lock = photoNeedsLock(memos.find((x) => x.id === currentId));
+    focusEditor(); ensureLines(); fixLines();
+    const at = inEditor() && sel().rangeCount ? sel().getRangeAt(0).cloneRange() : null;
+    const blob = await window.KeepsakeInk.open({ confirm: inkConfirm });
+    if (!blob || currentId !== memoId) return;
+    let pic;
+    try { pic = await storePic(blob, lock); } catch (e) { askAlert("손글씨를 넣지 못했어", String((e && e.message) || e)); return; }
+    if (currentId !== memoId) return;
+    focusEditor();
+    if (at && editor.contains(at.startContainer)) { sel().removeAllRanges(); sel().addRange(at); }
+    const img = Object.assign(document.createElement("img"), { alt: "손글씨", src: pic.url });
+    img.dataset.img = pic.id;
+    img.dataset.ink = "1";
+    const line = placePic(img, inEditor() ? lineOf(sel().anchorNode) : editor.lastElementChild);
+    caretBelow(line);
     afterEdit();
-    flashMeta(files.length > 1 ? `사진 ${files.length}장을 넣었어` : "사진을 넣었어");
+    flashMeta("손글씨를 넣었어");
+  }
+  async function editInk(img) {
+    const why = photoBlocked();
+    if (why) { askAlert("손글씨를 고칠 수 없어", why); return; }
+    const memoId = currentId, lock = photoNeedsLock(memos.find((x) => x.id === currentId));
+    let raw = await Promise.resolve(api.getImage(img.dataset.img)).catch(() => null);
+    if (raw && (await isLockedBlob(raw))) raw = await unsealPhoto(raw);
+    const data = raw && (await window.KeepsakeInk.read(raw));
+    if (!data) { askAlert("이 손글씨는 고칠 수 없어", "선 정보를 읽지 못했어. 다른 기기에서 넣은 거라면 동기화가 끝난 뒤에 다시 해 줘."); return; }
+    const blob = await window.KeepsakeInk.open({ data, confirm: inkConfirm });
+    if (!blob || currentId !== memoId || !editor.contains(img)) return;
+    let pic;
+    try { pic = await storePic(blob, lock); } catch (e) { askAlert("손글씨를 저장하지 못했어", String((e && e.message) || e)); return; }
+    if (currentId !== memoId || !editor.contains(img)) return;
+    img.dataset.img = pic.id;
+    img.src = pic.url;
+    img.classList.remove("missing", "loading");
+    afterEdit();
+    flashMeta("손글씨를 고쳤어");
   }
 
   // Puts an inline element at the caret (replacing a selection) and the caret right after it.
@@ -4339,8 +4400,10 @@
     const prevLine = () => { let p = line && line.previousElementSibling; while (p && p.classList.contains("folded")) p = p.previousElementSibling; return p; };
     const nextLine = () => { let n = line && line.nextElementSibling; while (n && n.classList.contains("folded")) n = n.nextElementSibling; return n; };
     const items = [];
-    if (m && isDiary(m)) {
-      const rep = img.dataset.rep === "1" || (!editor.querySelector("img[data-rep]") && editor.querySelector("img[data-img]") === img);
+    const ink = img.dataset.ink === "1";
+    if (ink) items.push({ label: "손글씨 고치기", onPick: () => editInk(img) }, "-");
+    if (m && isDiary(m) && !ink) {
+      const rep = img.dataset.rep === "1" || (!editor.querySelector("img[data-rep]") && editor.querySelector("img[data-img]:not([data-ink])") === img);
       items.push({ label: "이 날의 대표 사진", checked: rep, onPick: () => {
         for (const x of editor.querySelectorAll("img[data-rep]")) x.removeAttribute("data-rep");
         img.dataset.rep = "1";
@@ -4352,7 +4415,7 @@
     } });
     if (prevLine()) items.push({ label: "위로 옮기기", onPick: () => movePhoto(img, { line: prevLine(), after: false }) });
     if (nextLine()) items.push({ label: "아래로 옮기기", onPick: () => movePhoto(img, { line: nextLine(), after: true }) });
-    items.push({ label: "사진 지우기", danger: true, onPick: () => {
+    items.push({ label: ink ? "손글씨 지우기" : "사진 지우기", danger: true, onPick: () => {
       const l = lineOf(img);
       img.remove();
       if (l && !l.textContent.trim() && !l.querySelector("img,hr")) { if (l.nextElementSibling || l.previousElementSibling) l.remove(); else l.replaceChildren(document.createElement("br")); }
@@ -4456,6 +4519,8 @@
     $("photo-input").click();
   };
   $("photo-input").onchange = (e) => { const fs = [...e.target.files]; e.target.value = ""; insertPhotos(fs); };
+  $("f-ink").hidden = !canPhoto();
+  $("f-ink").onclick = () => insertInk();
   // Clicking the ▸ arrow of a toggle (its left padding) folds / unfolds it.
   editor.addEventListener("mousedown", (e) => {
     const line = e.target.nodeType === 1 ? lineOf(e.target) : null;
@@ -4734,4 +4799,693 @@
     renderStatus();
     setInterval(renderStatus, 30000); // keeps "동기화됨 HH:MM" fresh
   })();
+})();
+
+// ---------- 손글씨 (handwriting) ----------
+// Kept apart from the app above so it can become an app of its own later; the app only calls
+// window.KeepsakeInk.open() and .read(). A handwriting page is saved as a PNG, so it is shown,
+// synced, locked and copied like any photo, and the PNG also carries the strokes (a "KeepsakeInk"
+// zTXt chunk, or tEXt where compression isn't available) so the page can be opened and edited again.
+(function () {
+  const W = 1000, PAGE_H = 1400, GROW = 700, MAX_H = PAGE_H * 6, KEY = "KeepsakeInk";
+  const PEN_COLORS = [["#1d2230", "검정"], ["#1f4fbf", "파랑"], ["#d1342f", "빨강"], ["#24854a", "초록"]];
+  const PENCIL_COLORS = [["#3d424c", "흑연"], ["#2b5fb8", "파랑"], ["#c43b35", "빨강"], ["#2f7d4f", "초록"]];
+  const HL_COLORS = [["#ffd43b", "노랑"], ["#8ce99a", "연두"], ["#74c0fc", "하늘"], ["#faa2c1", "분홍"]];
+  // pen = 만년필 (width follows pressure), ball = 볼펜 (even line), pencil = 연필 (grainy, darker when pressed)
+  const LINES = ["pen", "ball", "pencil"], KINDS = LINES.concat("hl");
+  const COLORS = { pen: PEN_COLORS, ball: PEN_COLORS, pencil: PENCIL_COLORS, hl: HL_COLORS };
+  const SIZES = { pen: [2.2, 3.6, 6], ball: [1.6, 2.4, 3.4], pencil: [2.4, 3.6, 5.5], hl: [16, 24, 34], eraser: [6, 14, 30] }; // page units (page is 1000 wide)
+  const PAPERS = [["plain", "무지"], ["lined", "줄"], ["grid", "모눈"]];
+  const HEX = /^#[0-9a-f]{6}$/i;
+
+  // ---- per-device tool choices ----
+  const PREF = "cm-ink";
+  // col / sz: the color and size picked for each tool (indexes into COLORS / SIZES).
+  const DEFAULTS = { pen: false, tool: "pen", col: { pen: 0, ball: 0, pencil: 0, hl: 0 }, sz: { pen: 1, ball: 1, pencil: 1, hl: 1, eraser: 1 }, em: "part", paper: "lined" };
+  const prefStore = window.cmStorage || (() => { try { return window.localStorage; } catch (e) { return null; } })();
+  function loadPrefs() {
+    let o = {};
+    try { o = JSON.parse((prefStore && prefStore.getItem(PREF)) || "{}") || {}; } catch (e) { o = {}; }
+    const p = Object.assign({}, DEFAULTS, o);
+    // Settings saved before 볼펜 / 연필 (pc, ps, hc, hs, es) carry over.
+    p.col = Object.assign({}, DEFAULTS.col, o.pc != null ? { pen: o.pc, ball: o.pc } : null, o.hc != null ? { hl: o.hc } : null, o.col);
+    p.sz = Object.assign({}, DEFAULTS.sz, o.ps != null ? { pen: o.ps } : null, o.hs != null ? { hl: o.hs } : null, o.es != null ? { eraser: o.es } : null, o.sz);
+    for (const k of ["pc", "ps", "hc", "hs", "es"]) delete p[k];
+    for (const k in DEFAULTS.col) if (!(p.col[k] >= 0 && p.col[k] < COLORS[k].length)) p.col[k] = 0;
+    for (const k in DEFAULTS.sz) if (!(p.sz[k] >= 0 && p.sz[k] < 3)) p.sz[k] = 1;
+    if (!KINDS.includes(p.tool) && p.tool !== "eraser") p.tool = "pen";
+    return p;
+  }
+  function savePrefs(p) { try { if (prefStore) prefStore.setItem(PREF, JSON.stringify(p)); } catch (e) {} }
+
+  // ---- PNG with the strokes inside ----
+  const CRC = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+    return t;
+  })();
+  function crc32(b) { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+  const SIG = [137, 80, 78, 71, 13, 10, 26, 10];
+  const ascii = (s) => Uint8Array.from(s, (ch) => ch.charCodeAt(0));
+  function concat(...parts) {
+    const len = parts.reduce((n, p) => n + p.length, 0), out = new Uint8Array(len);
+    let at = 0;
+    for (const p of parts) { out.set(p, at); at += p.length; }
+    return out;
+  }
+  function chunk(type, data) {
+    const out = new Uint8Array(12 + data.length), dv = new DataView(out.buffer);
+    dv.setUint32(0, data.length);
+    out.set(ascii(type), 4);
+    out.set(data, 8);
+    dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+    return out;
+  }
+  async function pipe(bytes, stream) {
+    return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+  }
+  async function withStrokes(png, json) {
+    const src = new Uint8Array(await png.arrayBuffer());
+    const text = ascii(json); // the JSON is plain ASCII (numbers, hex colors, a few words)
+    let c = null;
+    if (typeof CompressionStream === "function") {
+      try { c = chunk("zTXt", concat(ascii(KEY), [0, 0], await pipe(text, new CompressionStream("deflate")))); } catch (e) { c = null; }
+    }
+    if (!c) c = chunk("tEXt", concat(ascii(KEY), [0], text));
+    // The chunk goes right before IEND (always the last 12 bytes of a canvas PNG).
+    const end = src.length - 12;
+    if (String.fromCharCode(...src.subarray(end + 4, end + 8)) !== "IEND") throw new Error("PNG 형식 오류");
+    return new Blob([src.subarray(0, end), c, src.subarray(end)], { type: "image/png" });
+  }
+  // The strokes stored in a picture, or null when it isn't a handwriting page.
+  async function read(blob) {
+    try {
+      const b = new Uint8Array(await blob.arrayBuffer());
+      if (b.length < 20 || SIG.some((v, i) => b[i] !== v)) return null;
+      const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      for (let p = 8; p + 12 <= b.length;) {
+        const len = dv.getUint32(p), type = String.fromCharCode(...b.subarray(p + 4, p + 8));
+        if (type === "IEND") break;
+        const d = b.subarray(p + 8, p + 8 + len);
+        if ((type === "zTXt" || type === "tEXt") && d.length > KEY.length + 1 &&
+            String.fromCharCode(...d.subarray(0, KEY.length)) === KEY && d[KEY.length] === 0) {
+          const raw = type === "tEXt" ? d.subarray(KEY.length + 1) : await pipe(d.subarray(KEY.length + 2), new DecompressionStream("deflate"));
+          return parse(JSON.parse(new TextDecoder().decode(raw)));
+        }
+        p += 12 + len;
+      }
+    } catch (e) {}
+    return null;
+  }
+  // Points are kept as [x, y, pressure, x, y, pressure, …] in page units; stored as whole numbers
+  // (tenths of a unit, pressure in %) written as differences from the previous point.
+  function encode(pts) {
+    const out = [];
+    let px = 0, py = 0, pp = 0;
+    for (let i = 0; i < pts.length; i += 3) {
+      const x = Math.round(pts[i] * 10), y = Math.round(pts[i + 1] * 10), p = Math.round(pts[i + 2] * 100);
+      out.push(x - px, y - py, p - pp);
+      px = x; py = y; pp = p;
+    }
+    return out.join(",");
+  }
+  function decode(s) {
+    const v = s.split(",").map(Number), pts = [];
+    let x = 0, y = 0, p = 0;
+    for (let i = 0; i + 2 < v.length; i += 3) { x += v[i]; y += v[i + 1]; p += v[i + 2]; pts.push(x / 10, y / 10, p / 100); }
+    return pts;
+  }
+  function parse(o) {
+    if (!o || o.v !== 1 || !Array.isArray(o.s)) return null;
+    const h = Math.min(MAX_H, Math.max(PAGE_H, Math.round(+o.h) || PAGE_H));
+    const paper = PAPERS.some((p) => p[0] === o.paper) ? o.paper : "plain";
+    const s = [];
+    for (const t of o.s) {
+      if (!t || !KINDS.includes(t.t) ||!HEX.test(t.c || "") || !(t.w > 0 && t.w < 100) || typeof t.d !== "string") continue;
+      const pts = decode(t.d);
+      if (pts.length >= 3 && pts.every(Number.isFinite)) s.push({ t: t.t, c: t.c, w: +t.w, pts });
+    }
+    return { h, paper, s };
+  }
+  const toJSON = (st) => JSON.stringify({ v: 1, w: W, h: st.h, paper: st.paper, s: st.s.map((t) => ({ t: t.t, c: t.c, w: t.w, d: encode(t.pts) })) });
+
+  // ---- drawing ----
+  const clamp01 = (p) => Math.min(1, Math.max(0, p));
+  const WIDTH = { // pressure → width factor
+    pen: (p) => 0.3 + 1.5 * Math.pow(clamp01(p), 0.75), // 만년필: thin when light, broad when pressed
+    ball: (p) => 0.85 + 0.3 * clamp01(p),                // 볼펜: almost the same width throughout
+    pencil: (p) => 0.7 + 0.6 * clamp01(p),               // 연필: a little wider when pressed
+  };
+  // 연필 grain: the line is filled with a fixed speckle (like graphite catching on paper). Pressing
+  // harder fills in more of the speckle. The speckle is the same every time (seeded), sits on the page
+  // (not on the line), and each denser level includes the lighter ones, so pieces that overlap don't
+  // darken.
+  const GRAIN = [0.38, 0.55, 0.72, 0.88], GRAIN_PX = 128, GRAIN_SCALE = 0.45;
+  const grainLevel = (p) => (p < 0.25 ? 0 : p < 0.45 ? 1 : p < 0.7 ? 2 : 3);
+  const grainNoise = (() => {
+    let a = 0x6b657073; // mulberry32
+    const rnd = () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const n = GRAIN_PX * GRAIN_PX, white = new Float32Array(n), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) white[i] = rnd();
+    // A light blur along one diagonal gives the grain a slight drawn-on direction instead of plain static.
+    for (let y = 0; y < GRAIN_PX; y++) for (let x = 0; x < GRAIN_PX; x++) {
+      const at = (dx, dy) => white[((y + dy + GRAIN_PX) % GRAIN_PX) * GRAIN_PX + ((x + dx + GRAIN_PX) % GRAIN_PX)];
+      out[y * GRAIN_PX + x] = at(0, 0) * 0.6 + (at(1, -1) + at(-1, 1)) * 0.2;
+    }
+    // Spread the values evenly over 0..1 so the GRAIN levels mean "this share of the speckle is filled".
+    const order = Array.from(out.keys()).sort((i, j) => out[i] - out[j]);
+    order.forEach((i, r) => { out[i] = r / n; });
+    return out;
+  })();
+  const grainTiles = new Map(), grainPatterns = new WeakMap();
+  function grain(g, color, level) {
+    let per = grainPatterns.get(g);
+    if (!per) grainPatterns.set(g, (per = new Map()));
+    const key = color + level;
+    let pat = per.get(key);
+    if (pat) return pat;
+    let tile = grainTiles.get(key);
+    if (!tile) {
+      tile = document.createElement("canvas");
+      tile.width = tile.height = GRAIN_PX;
+      const tg = tile.getContext("2d"), img = tg.createImageData(GRAIN_PX, GRAIN_PX);
+      const r = parseInt(color.slice(1, 3), 16), gr = parseInt(color.slice(3, 5), 16), b = parseInt(color.slice(5, 7), 16);
+      for (let i = 0; i < grainNoise.length; i++) {
+        img.data[i * 4] = r; img.data[i * 4 + 1] = gr; img.data[i * 4 + 2] = b;
+        img.data[i * 4 + 3] = grainNoise[i] < GRAIN[level] ? 255 : 0;
+      }
+      tg.putImageData(img, 0, 0);
+      grainTiles.set(key, tile);
+    }
+    pat = g.createPattern(tile, "repeat");
+    try { pat.setTransform(new DOMMatrix([GRAIN_SCALE, 0, 0, GRAIN_SCALE, 0, 0])); } catch (e) {}
+    per.set(key, pat);
+    return pat;
+  }
+  function drawPaper(g, h, paper) {
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, W, h);
+    if (paper === "lined") {
+      g.strokeStyle = "#cdd6e4"; g.lineWidth = 1.4; g.beginPath();
+      for (let y = 140; y < h - 30; y += 52) { g.moveTo(40, y); g.lineTo(W - 40, y); }
+      g.stroke();
+      g.strokeStyle = "#f0bdb8"; g.beginPath(); g.moveTo(110, 40); g.lineTo(110, h - 40); g.stroke();
+    } else if (paper === "grid") {
+      g.strokeStyle = "#dfe5ee"; g.lineWidth = 1.2; g.beginPath();
+      const bottom = 40 + Math.floor((h - 80) / 40) * 40;
+      for (let x = 40; x <= W - 40; x += 40) { g.moveTo(x, 40); g.lineTo(x, bottom); }
+      for (let y = 40; y <= bottom; y += 40) { g.moveTo(40, y); g.lineTo(W - 40, y); }
+      g.stroke();
+    }
+  }
+  // A pen, ballpoint or pencil line: small curved pieces through the midpoints, each as wide as the
+  // pressure there (a pencil piece also as dense). A highlighter line: one see-through path of even
+  // width (so it doesn't darken where it overlaps itself).
+  function drawStroke(g, s, extra) {
+    const p = extra && extra.length ? s.pts.concat(extra) : s.pts, n = p.length / 3;
+    if (!n) return;
+    g.lineCap = "round"; g.lineJoin = "round"; g.strokeStyle = s.c; g.fillStyle = s.c;
+    if (s.t === "hl") {
+      g.save();
+      g.globalAlpha = 0.42; g.lineWidth = s.w;
+      g.beginPath(); g.moveTo(p[0], p[1]);
+      for (let i = 1; i < n - 1; i++) g.quadraticCurveTo(p[i * 3], p[i * 3 + 1], (p[i * 3] + p[i * 3 + 3]) / 2, (p[i * 3 + 1] + p[i * 3 + 4]) / 2);
+      if (n > 1) g.lineTo(p[n * 3 - 3], p[n * 3 - 2]); else g.lineTo(p[0] + 0.01, p[1]);
+      g.stroke();
+      g.restore();
+      return;
+    }
+    const wf = WIDTH[s.t] || WIDTH.pen, wa = (i) => s.w * wf(p[i * 3 + 2]);
+    const pencil = s.t === "pencil";
+    if (pencil) { g.save(); g.imageSmoothingEnabled = false; } // crisp speckle; smoothing would blur it into a flat grey
+    const ink = (i) => { if (pencil) g.strokeStyle = g.fillStyle = grain(g, s.c, grainLevel(p[i * 3 + 2])); };
+    if (n === 1) { ink(0); g.beginPath(); g.arc(p[0], p[1], wa(0) / 2, 0, Math.PI * 2); g.fill(); }
+    else {
+      let sx = p[0], sy = p[1];
+      for (let i = 1; i < n - 1; i++) {
+        const ex = (p[i * 3] + p[i * 3 + 3]) / 2, ey = (p[i * 3 + 1] + p[i * 3 + 4]) / 2;
+        g.lineWidth = wa(i); ink(i);
+        g.beginPath(); g.moveTo(sx, sy); g.quadraticCurveTo(p[i * 3], p[i * 3 + 1], ex, ey); g.stroke();
+        sx = ex; sy = ey;
+      }
+      g.lineWidth = wa(n - 1); ink(n - 1);
+      g.beginPath(); g.moveTo(sx, sy); g.lineTo(p[n * 3 - 3], p[n * 3 - 2]); g.stroke();
+    }
+    if (pencil) g.restore();
+  }
+  function box(s) { // [minX, minY, maxX, maxY] including the line width
+    if (!s.bb) {
+      let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+      for (let i = 0; i < s.pts.length; i += 3) { a = Math.min(a, s.pts[i]); b = Math.min(b, s.pts[i + 1]); c = Math.max(c, s.pts[i]); d = Math.max(d, s.pts[i + 1]); }
+      const m = s.t === "hl" ? s.w / 2 : s.w;
+      s.bb = [a - m, b - m, c + m, d + m];
+    }
+    return s.bb;
+  }
+  function drawAll(g, list, view) { // highlighters under the pen lines; view: [x0, y0, x1, y1] to skip what's outside
+    const vis = (s) => { if (!view) return true; const b = box(s); return b[2] >= view[0] && b[0] <= view[2] && b[3] >= view[1] && b[1] <= view[3]; };
+    for (const s of list) if (s.t === "hl" && vis(s)) drawStroke(g, s);
+    for (const s of list) if (s.t !== "hl" && vis(s)) drawStroke(g, s);
+  }
+  // Extra points so no two are more than `step` apart (the partial eraser works point by point).
+  function resample(pts, step) {
+    const out = [pts[0], pts[1], pts[2]];
+    for (let i = 3; i < pts.length; i += 3) {
+      const x0 = out[out.length - 3], y0 = out[out.length - 2], p0 = out[out.length - 1];
+      const d = Math.hypot(pts[i] - x0, pts[i + 1] - y0), k = Math.ceil(d / step);
+      for (let j = 1; j < k; j++) out.push(x0 + (pts[i] - x0) * j / k, y0 + (pts[i + 1] - y0) * j / k, p0 + (pts[i + 2] - p0) * j / k);
+      out.push(pts[i], pts[i + 1], pts[i + 2]);
+    }
+    return out;
+  }
+  function segDist(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy;
+    const t = l ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l)) : 0;
+    return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+  }
+  const reach = (s, r) => r + (s.t === "hl" ? s.w / 2 : s.w * 0.6);
+  function touches(s, x, y, r) {
+    const b = box(s);
+    if (x < b[0] - r || x > b[2] + r || y < b[1] - r || y > b[3] + r) return false;
+    const p = s.pts, rr = reach(s, r);
+    if (p.length === 3) return Math.hypot(p[0] - x, p[1] - y) <= rr;
+    for (let i = 3; i < p.length; i += 3) if (segDist(x, y, p[i - 3], p[i - 2], p[i], p[i + 1]) <= rr) return true;
+    return false;
+  }
+  // Partial eraser: the parts of a line outside the eraser, or null when the eraser misses it.
+  function cut(s, x, y, r) {
+    if (!touches(s, x, y, r)) return null;
+    const p = s.pts, rr = reach(s, r), pieces = [];
+    let cur = [];
+    for (let i = 0; i < p.length; i += 3) {
+      if (Math.hypot(p[i] - x, p[i + 1] - y) <= rr) { if (cur.length) pieces.push(cur); cur = []; }
+      else cur.push(p[i], p[i + 1], p[i + 2]);
+    }
+    if (cur.length) pieces.push(cur);
+    if (pieces.length === 1 && pieces[0].length === p.length) return null; // only grazed between two points
+    return pieces.filter((q) => q.length >= 6).map((q) => ({ t: s.t, c: s.c, w: s.w, pts: q }));
+  }
+
+  // ---- export ----
+  async function toPNG(st) {
+    let bottom = 0; // the picture ends a little below the writing (the page itself stays as long as it was)
+    for (const s of st.s) bottom = Math.max(bottom, box(s)[3]);
+    const h = Math.min(st.h, Math.max(360, Math.ceil(bottom + 70)));
+    const k = Math.min(1.5, Math.sqrt(14e6 / (W * h)));
+    const c = document.createElement("canvas");
+    c.width = Math.round(W * k); c.height = Math.round(h * k);
+    const g = c.getContext("2d");
+    g.setTransform(k, 0, 0, k, 0, 0);
+    drawPaper(g, h, st.paper);
+    drawAll(g, st.s);
+    const png = await new Promise((ok) => c.toBlob(ok, "image/png"));
+    if (!png) throw new Error("손글씨를 그림으로 만들지 못했어");
+    return withStrokes(png, toJSON(st));
+  }
+
+  // ---- the editor ----
+  const svg = (d, extra = "") => `<svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true" ${extra}>${d}</svg>`;
+  const ICON = {
+    undo: svg('<path d="M9 7L4.5 11.5 9 16M5 11.5h9.5a5 5 0 0 1 0 10H12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'),
+    redo: svg('<path d="M15 7l4.5 4.5L15 16M19 11.5H9.5a5 5 0 0 0 0 10H12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'),
+    // The three writing tools: drawn upright, then tilted so the tip points down-left.
+    pen: svg('<g transform="rotate(45 12 12)" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" fill="none"><rect x="9.8" y="1" width="4.4" height="8" rx="1.5"/><path d="M8.3 9h7.4l-.9 5.2L12 21.8l-2.8-7.6z"/><circle cx="12" cy="13.6" r="1.1"/><path d="M12 14.7v4.6"/></g>'),
+    ball: svg('<g transform="rotate(45 12 12)" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" fill="none"><rect x="10.3" y="1" width="3.4" height="15" rx="1.4"/><path d="M10.8 16L12 21l1.2-5"/><path d="M15 2.2v6"/></g>'),
+    pencil: svg('<g transform="rotate(45 12 12)" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" fill="none"><path d="M9.5 1.5h5v13h-5z"/><path d="M9.5 4.2h5"/><path d="M9.5 14.5L12 21.5l2.5-7"/><path d="M11.2 19.3L12 21.5l.8-2.2z" fill="currentColor"/></g>'),
+    hl: svg('<path d="M14.5 4.5l5 5-8 8H6.5v-5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/><path d="M12 7l5 5" stroke="currentColor" stroke-width="1.8"/><path d="M4 21h9" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity=".45"/>'),
+    eraser: svg('<path d="M9.5 19.5L4 14a2 2 0 0 1 0-2.8l7.2-7.2a2 2 0 0 1 2.8 0l5.6 5.6a2 2 0 0 1 0 2.8l-7.6 7.6zM20 19.5H9.5M7.5 10.5l6.5 6.5" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" fill="none"/>'),
+    minus: svg('<path d="M6 12h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'),
+    plus: svg('<path d="M12 6v12M6 12h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>'),
+  };
+  let busy = false;
+
+  function open(o = {}) {
+    if (busy) return Promise.resolve(null);
+    busy = true;
+    return new Promise((resolve) => {
+      const prefs = loadPrefs();
+      const fresh = !o.data;
+      let st = o.data ? { h: o.data.h, paper: o.data.paper, s: o.data.s } : { h: PAGE_H, paper: prefs.paper, s: [] };
+      let hist = [st], at = 0;
+      const root = document.createElement("div");
+      root.className = "ink";
+      root.setAttribute("role", "dialog");
+      root.setAttribute("aria-modal", "true");
+      root.setAttribute("aria-label", "손글씨");
+      root.innerHTML = `
+        <div class="ink-bar">
+          <button type="button" class="ink-txt" data-a="cancel">취소</button>
+          <span class="ink-grp"><button type="button" class="ink-b" data-a="undo" title="되돌리기 (Ctrl+Z)" aria-label="되돌리기">${ICON.undo}</button><button type="button" class="ink-b" data-a="redo" title="다시 하기 (Ctrl+Y)" aria-label="다시 하기">${ICON.redo}</button></span>
+          <span class="ink-grp" role="radiogroup" aria-label="도구"><button type="button" class="ink-b" data-tool="pen" role="radio" title="만년필 (누르는 만큼 굵어져)" aria-label="만년필">${ICON.pen}</button><button type="button" class="ink-b" data-tool="ball" role="radio" title="볼펜 (고른 굵기)" aria-label="볼펜">${ICON.ball}</button><button type="button" class="ink-b" data-tool="pencil" role="radio" title="연필 (누르는 만큼 진해져)" aria-label="연필">${ICON.pencil}</button><button type="button" class="ink-b" data-tool="hl" role="radio" title="형광펜" aria-label="형광펜">${ICON.hl}</button><button type="button" class="ink-b" data-tool="eraser" role="radio" title="지우개" aria-label="지우개">${ICON.eraser}</button></span>
+          <span class="ink-grp ink-opts"></span>
+          <span class="ink-grp"><button type="button" class="ink-txt" data-a="paper" title="종이 바꾸기"></button><button type="button" class="ink-b" data-a="out" title="작게 보기" aria-label="작게 보기">${ICON.minus}</button><button type="button" class="ink-txt" data-a="fit" title="폭에 맞추기">맞춤</button><button type="button" class="ink-b" data-a="in" title="크게 보기" aria-label="크게 보기">${ICON.plus}</button></span>
+          <button type="button" class="ink-txt primary" data-a="done">완료</button>
+        </div>
+        <div class="ink-stage"><canvas class="ink-view"></canvas><canvas class="ink-live"></canvas><div class="ink-hint" aria-live="polite"></div></div>`;
+      document.body.appendChild(root);
+      const q = (s) => root.querySelector(s);
+      const stage = q(".ink-stage"), view = q(".ink-view"), live = q(".ink-live"), hintEl = q(".ink-hint");
+      const vg = view.getContext("2d"), lg = live.getContext("2d", { desynchronized: true }) || live.getContext("2d");
+
+      // ---- camera: z = screen px per page unit, (ox, oy) = page point at the top-left corner ----
+      const M = 16;
+      let z = 1, ox = 0, oy = 0, vw = 0, vh = 0, dpr = 1, fitted = false;
+      const zFit = () => Math.max(0.1, (vw - 2 * M) / W);
+      function clampCam() {
+        const pw = W * z, ph = st.h * z;
+        ox = pw + 2 * M <= vw ? -((vw - pw) / 2) / z : Math.min(Math.max(ox, -M / z), W - (vw - M) / z);
+        oy = ph + 2 * M <= vh ? -M / z : Math.min(Math.max(oy, -M / z), st.h - (vh - M) / z);
+      }
+      function fit() { z = Math.min(2.4, zFit()); ox = 0; oy = -M / z; clampCam(); }
+      function zoomAt(nz, cx, cy) {
+        const px = ox + cx / z, py = oy + cy / z;
+        z = Math.min(6, Math.max(zFit() * 0.5, nz));
+        ox = px - cx / z; oy = py - cy / z;
+        clampCam();
+      }
+
+      // ---- the whole page drawn once into a picture, so moving around is fast ----
+      let pageCv = null, B = 1, needPage = true;
+      function rebuildPage() {
+        B = Math.min(2, Math.sqrt(9e6 / (W * st.h)));
+        if (!pageCv) pageCv = document.createElement("canvas");
+        pageCv.width = Math.round(W * B); pageCv.height = Math.round(st.h * B);
+        const g = pageCv.getContext("2d");
+        g.setTransform(B, 0, 0, B, 0, 0);
+        drawPaper(g, st.h, st.paper);
+        drawAll(g, st.s);
+        needPage = false;
+      }
+      let crispTimer = 0;
+      function render(crisp) {
+        if (needPage) rebuildPage();
+        clearTimeout(crispTimer);
+        vg.setTransform(1, 0, 0, 1, 0, 0);
+        vg.clearRect(0, 0, view.width, view.height);
+        const k = z * dpr;
+        vg.setTransform(k, 0, 0, k, -ox * k, -oy * k);
+        vg.save();
+        vg.shadowColor = "rgba(20, 30, 60, .22)"; vg.shadowBlur = 14 * dpr; vg.shadowOffsetY = 2 * dpr;
+        vg.fillStyle = "#fff"; vg.fillRect(0, 0, W, st.h);
+        vg.restore();
+        const sharpEnough = k <= B * 1.1;
+        if (sharpEnough || !crisp) {
+          vg.imageSmoothingEnabled = true; vg.imageSmoothingQuality = "high";
+          vg.drawImage(pageCv, 0, 0, W, st.h);
+          if (!sharpEnough) crispTimer = setTimeout(() => render(true), 140);
+        } else { // zoomed in past the picture's detail: draw the visible part from the lines themselves
+          const v = [ox, oy, ox + vw / z, oy + vh / z];
+          vg.save();
+          vg.beginPath(); vg.rect(Math.max(0, v[0]), Math.max(0, v[1]), Math.min(W, v[2]) - Math.max(0, v[0]), Math.min(st.h, v[3]) - Math.max(0, v[1])); vg.clip();
+          drawPaper(vg, st.h, st.paper);
+          drawAll(vg, st.s, v);
+          vg.restore();
+        }
+      }
+      function resize() {
+        const r = rect = stage.getBoundingClientRect();
+        dpr = Math.min(3, window.devicePixelRatio || 1);
+        vw = Math.max(1, r.width); vh = Math.max(1, r.height);
+        for (const c of [view, live]) { c.width = Math.round(vw * dpr); c.height = Math.round(vh * dpr); c.style.width = vw + "px"; c.style.height = vh + "px"; }
+        if (!fitted) { fit(); fitted = true; } else clampCam();
+        render(true);
+        drawLive();
+      }
+      const ro = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null;
+      if (ro) ro.observe(stage); else window.addEventListener("resize", resize);
+
+      // ---- toolbar ----
+      const sizeIdx = () => prefs.sz[prefs.tool];
+      const curSize = () => SIZES[prefs.tool][sizeIdx()];
+      const curColor = () => COLORS[prefs.tool][prefs.col[prefs.tool]][0];
+      function renderBar() {
+        for (const b of root.querySelectorAll("[data-tool]")) {
+          const on = b.dataset.tool === prefs.tool;
+          b.classList.toggle("on", on); b.setAttribute("aria-checked", on ? "true" : "false");
+        }
+        const opts = q(".ink-opts");
+        let h = "";
+        if (prefs.tool === "eraser") {
+          h += `<button type="button" class="ink-txt${prefs.em === "part" ? " on" : ""}" data-em="part" title="지나간 부분만 지워">부분</button>`;
+          h += `<button type="button" class="ink-txt${prefs.em === "stroke" ? " on" : ""}" data-em="stroke" title="닿은 획을 통째로 지워">획 전체</button>`;
+        } else {
+          const cs = COLORS[prefs.tool], ci = prefs.col[prefs.tool];
+          h += cs.map(([c, n], i) => `<button type="button" class="ink-sw${i === ci ? " on" : ""}" data-c="${i}" style="--c:${c}" title="${n}" aria-label="${n}"></button>`).join("");
+        }
+        h += `<span class="ink-gap"></span>` + [0, 1, 2].map((i) => `<button type="button" class="ink-sz${i === sizeIdx() ? " on" : ""}" data-s="${i}" title="${["가늘게", "보통", "굵게"][i]}" aria-label="${["가늘게", "보통", "굵게"][i]}"><i style="--d:${[5, 9, 14][i]}px"></i></button>`).join("");
+        opts.innerHTML = h;
+        q('[data-a="paper"]').textContent = "종이: " + PAPERS.find((p) => p[0] === st.paper)[1];
+        q('[data-a="undo"]').disabled = at <= 0;
+        q('[data-a="redo"]').disabled = at >= hist.length - 1;
+      }
+      function hint() {
+        hintEl.textContent = prefs.pen ? "펜으로 쓰고, 손가락으로 옮기거나 두 손가락으로 확대해" : "두 손가락으로 옮기거나 확대해";
+      }
+
+      // ---- history ----
+      function pushState(next) {
+        hist = hist.slice(0, at + 1);
+        hist.push(next);
+        if (hist.length > 200) hist.shift();
+        at = hist.length - 1;
+        st = next;
+        renderBar();
+      }
+      function goTo(i) {
+        if (i < 0 || i >= hist.length || drawing) return;
+        at = i; st = hist[at];
+        needPage = true; clampCam(); render(true); renderBar();
+      }
+      const dirty = () => st !== hist[0];
+
+      // ---- drawing ----
+      const fingers = new Map(); // pointerId → { x, y } for moving / zooming with fingers
+      const palms = new Set();   // touches taken for a resting hand while writing with the pen: ignored
+      let drawing = null, gesture = null, frameReq = 0, penUpAt = 0, rect = stage.getBoundingClientRect();
+      const local = (e) => ({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+      const toPage = (e) => { const l = local(e); return { x: ox + l.x / z, y: oy + l.y / z }; };
+      function drawLive() {
+        frameReq = 0;
+        lg.setTransform(1, 0, 0, 1, 0, 0);
+        lg.clearRect(0, 0, live.width, live.height);
+        if (needPage && !drawing) render(true);
+        if (!drawing) return;
+        const k = z * dpr;
+        lg.setTransform(k, 0, 0, k, -ox * k, -oy * k);
+        if (drawing.erase) {
+          if (drawing.last) {
+            lg.beginPath(); lg.arc(drawing.last.x, drawing.last.y, curSize(), 0, Math.PI * 2);
+            lg.lineWidth = 1.5 / z; lg.strokeStyle = "rgba(60, 70, 90, .7)"; lg.fillStyle = "rgba(255, 255, 255, .35)";
+            lg.fill(); lg.stroke();
+          }
+          return;
+        }
+        drawStroke(lg, drawing.s, drawing.pred);
+      }
+      const frame = () => { if (!frameReq) frameReq = requestAnimationFrame(drawLive); };
+      function addPoint(ev) {
+        const p0 = toPage(ev), d = drawing;
+        let p = ev.pointerType === "pen" ? ev.pressure : 0.5;
+        if (!(p > 0)) p = d.lastP == null ? 0.5 : d.lastP;
+        if (d.lastP != null) p = d.lastP * 0.35 + p * 0.65; // smooth out jumps in pressure
+        d.lastP = p;
+        const a = d.s.pts, n = a.length;
+        if (n && Math.hypot(a[n - 3] - p0.x, a[n - 2] - p0.y) < 0.35) { a[n - 1] = p; return; }
+        a.push(p0.x, p0.y, p);
+      }
+      function eraseTo(e) {
+        const qp = toPage(e), d = drawing, from = d.last || qp, r = curSize();
+        const dist = Math.hypot(qp.x - from.x, qp.y - from.y), steps = Math.max(1, Math.ceil(dist / (r * 0.5)));
+        let list = st.s, changed = false;
+        for (let k = 1; k <= steps; k++) {
+          const x = from.x + (qp.x - from.x) * k / steps, y = from.y + (qp.y - from.y) * k / steps, out = [];
+          for (const s of list) {
+            if (prefs.em === "stroke") { if (touches(s, x, y, r)) changed = true; else out.push(s); continue; }
+            const c = cut(s, x, y, r);
+            if (c) { changed = true; out.push(...c); } else out.push(s);
+          }
+          list = out;
+        }
+        d.last = qp;
+        if (changed) { st = { h: st.h, paper: st.paper, s: list }; needPage = true; render(true); }
+        frame();
+      }
+      function begin(e, finger) {
+        if (prefs.tool === "eraser") { drawing = { id: e.pointerId, erase: true, base: st, last: null, finger }; eraseTo(e); return; }
+        drawing = { id: e.pointerId, finger, lastP: null, pred: null, s: { t: prefs.tool, c: curColor(), w: curSize(), pts: [] } };
+        addPoint(e);
+        frame();
+      }
+      function finish() {
+        const d = drawing;
+        drawing = null;
+        if (!d) return;
+        if (d.erase) { if (st !== d.base) { const next = st; st = d.base; pushState(next); } frame(); return; }
+        const s = d.s;
+        s.pts = resample(s.pts, 4);
+        let h = st.h;
+        const bottom = box(s)[3];
+        while (bottom > h - 160 && h < MAX_H) h = Math.min(MAX_H, h + GROW); // writing near the end: the page grows
+        pushState({ h, paper: st.paper, s: st.s.concat([s]) });
+        if (!pageCv || needPage || h !== hist[at - 1].h || s.t === "hl") needPage = true;
+        else { const g = pageCv.getContext("2d"); g.setTransform(B, 0, 0, B, 0, 0); drawStroke(g, s); }
+        render(true);
+        frame();
+      }
+      function cancelStroke() { drawing = null; frame(); }
+      function startGesture() {
+        const ps = [...fingers.values()];
+        if (!ps.length) { gesture = null; return; }
+        if (ps.length >= 2) {
+          const [a, b] = ps, cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+          gesture = { d: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), z, px: ox + cx / z, py: oy + cy / z };
+        } else gesture = { d: 0, z, px: ox + ps[0].x / z, py: oy + ps[0].y / z };
+      }
+      function moveGesture() {
+        const ps = [...fingers.values()];
+        if (!gesture || !ps.length) return;
+        let cx = ps[0].x, cy = ps[0].y;
+        if (ps.length >= 2 && gesture.d) {
+          const [a, b] = ps;
+          cx = (a.x + b.x) / 2; cy = (a.y + b.y) / 2;
+          z = Math.min(6, Math.max(zFit() * 0.5, gesture.z * Math.hypot(a.x - b.x, a.y - b.y) / gesture.d));
+        }
+        ox = gesture.px - cx / z; oy = gesture.py - cy / z;
+        clampCam();
+        render(false);
+      }
+      const capture = (id) => { try { live.setPointerCapture(id); } catch (e) {} };
+      live.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        rect = stage.getBoundingClientRect();
+        const finger = e.pointerType === "touch";
+        if (e.pointerType === "pen") {
+          if (!prefs.pen) { prefs.pen = true; savePrefs(prefs); hint(); }
+          // The pen wins over a hand already on the glass: those touches stop moving the page.
+          for (const id of fingers.keys()) palms.add(id);
+          fingers.clear(); gesture = null;
+        }
+        if (finger && prefs.pen && ((drawing && !drawing.finger) || Date.now() - penUpAt < 700 || e.width > 60 || e.height > 60)) {
+          palms.add(e.pointerId); // a palm resting while (or right after) writing
+          return;
+        }
+        if (finger && (prefs.pen || fingers.size || (drawing && drawing.finger))) {
+          // With a pen around, fingers only move the page (a resting palm doesn't draw); a second
+          // finger turns a finger stroke into moving / zooming.
+          if (drawing && drawing.finger) { if (drawing.erase) finish(); else cancelStroke(); }
+          fingers.set(e.pointerId, local(e));
+          capture(e.pointerId);
+          startGesture();
+          return;
+        }
+        if (drawing) return; // one line at a time
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        capture(e.pointerId);
+        if (finger) fingers.set(e.pointerId, local(e));
+        begin(e, finger);
+      });
+      live.addEventListener("pointermove", (e) => {
+        if (palms.has(e.pointerId)) return;
+        if (fingers.has(e.pointerId) && !(drawing && drawing.id === e.pointerId)) {
+          fingers.set(e.pointerId, local(e));
+          moveGesture();
+          return;
+        }
+        if (!drawing || drawing.id !== e.pointerId) return;
+        if (fingers.has(e.pointerId)) fingers.set(e.pointerId, local(e));
+        const evs = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
+        if (drawing.erase) { eraseTo(evs.length ? evs[evs.length - 1] : e); return; }
+        for (const c of evs.length ? evs : [e]) addPoint(c);
+        const pr = typeof e.getPredictedEvents === "function" ? e.getPredictedEvents() : [];
+        drawing.pred = null;
+        if (pr.length) { const p = toPage(pr[pr.length - 1]); drawing.pred = [p.x, p.y, drawing.lastP == null ? 0.5 : drawing.lastP]; }
+        frame();
+      });
+      const up = (e) => {
+        if (palms.delete(e.pointerId)) return;
+        if (e.pointerType === "pen") penUpAt = Date.now();
+        if (drawing && drawing.id === e.pointerId) { fingers.delete(e.pointerId); finish(); return; }
+        if (fingers.delete(e.pointerId)) { startGesture(); if (!fingers.size) render(true); }
+      };
+      live.addEventListener("pointerup", up);
+      live.addEventListener("pointercancel", up);
+      live.addEventListener("lostpointercapture", (e) => { if (drawing && drawing.id === e.pointerId) finish(); });
+      live.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        if (e.ctrlKey || e.metaKey) { const l = local(e); zoomAt(z * Math.exp(-e.deltaY * 0.0022), l.x, l.y); }
+        else { ox += (e.shiftKey ? e.deltaY : e.deltaX) / z; oy += (e.shiftKey ? 0 : e.deltaY) / z; clampCam(); }
+        render(false);
+      }, { passive: false });
+      live.addEventListener("contextmenu", (e) => e.preventDefault());
+
+      // ---- buttons ----
+      function setPaper() {
+        const i = PAPERS.findIndex((p) => p[0] === st.paper);
+        const paper = PAPERS[(i + 1) % PAPERS.length][0];
+        prefs.paper = paper; savePrefs(prefs);
+        pushState({ h: st.h, paper, s: st.s });
+        needPage = true; render(true);
+      }
+      async function close(result) {
+        if (closed) return;
+        closed = true;
+        busy = false;
+        if (ro) ro.disconnect(); else window.removeEventListener("resize", resize);
+        document.removeEventListener("keydown", onKey, true);
+        root.remove();
+        resolve(result);
+      }
+      let closed = false, saving = false;
+      async function cancel() {
+        if (saving) return;
+        if (dirty() && !(await (o.confirm ? o.confirm("저장하지 않고 닫을까?", "방금 쓴 손글씨가 사라져.") : Promise.resolve(window.confirm("저장하지 않고 닫을까?"))))) return;
+        close(null);
+      }
+      async function done() {
+        if (saving || drawing) return;
+        if (!dirty() || (fresh && !st.s.length)) { close(null); return; }
+        saving = true;
+        const btn = q('[data-a="done"]');
+        btn.textContent = "저장 중…"; btn.disabled = true;
+        try { close(await toPNG(st)); } catch (e) {
+          saving = false; btn.textContent = "완료"; btn.disabled = false;
+          hintEl.textContent = "저장하지 못했어: " + ((e && e.message) || e);
+        }
+      }
+      root.addEventListener("click", (e) => {
+        const b = e.target.closest("button");
+        if (!b || b.disabled) return;
+        if (b.dataset.tool) { prefs.tool = b.dataset.tool; savePrefs(prefs); renderBar(); return; }
+        if (b.dataset.c != null) { prefs.col[prefs.tool] = +b.dataset.c; savePrefs(prefs); renderBar(); return; }
+        if (b.dataset.s != null) { prefs.sz[prefs.tool] = +b.dataset.s; savePrefs(prefs); renderBar(); return; }
+        if (b.dataset.em) { prefs.em = b.dataset.em; savePrefs(prefs); renderBar(); return; }
+        const a = b.dataset.a;
+        if (a === "undo") goTo(at - 1);
+        else if (a === "redo") goTo(at + 1);
+        else if (a === "paper") setPaper();
+        else if (a === "fit") { fit(); render(true); }
+        else if (a === "in" || a === "out") { zoomAt(z * (a === "in" ? 1.25 : 0.8), vw / 2, vh / 2); render(true); }
+        else if (a === "cancel") cancel();
+        else if (a === "done") done();
+      });
+      // Keys stay here while the page is open (Ctrl+N and the like must not reach the memo behind).
+      function onKey(e) {
+        if (e.target && e.target.closest && e.target.closest("#ask")) return; // the "close without saving?" question
+        e.stopPropagation();
+        const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
+        if (mod && key === "z") { e.preventDefault(); goTo(e.shiftKey ? at + 1 : at - 1); }
+        else if (mod && key === "y") { e.preventDefault(); goTo(at + 1); }
+        else if (e.key === "Escape") { e.preventDefault(); cancel(); }
+        else if (mod && (key === "s" || e.key === "Enter")) { e.preventDefault(); done(); }
+        else if (mod) e.preventDefault();
+      }
+      document.addEventListener("keydown", onKey, true);
+
+      renderBar();
+      hint();
+      if (!ro) resize();
+    });
+  }
+
+  window.KeepsakeInk = { open, read };
 })();
