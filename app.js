@@ -4809,12 +4809,12 @@
 (function () {
   const W = 1000, PAGE_H = 1400, GROW = 700, MAX_H = PAGE_H * 6, KEY = "KeepsakeInk";
   const PEN_COLORS = [["#1d2230", "검정"], ["#1f4fbf", "파랑"], ["#d1342f", "빨강"], ["#24854a", "초록"]];
-  const PENCIL_COLORS = [["#3d424c", "흑연"], ["#2b5fb8", "파랑"], ["#c43b35", "빨강"], ["#2f7d4f", "초록"]];
+  const PENCIL_COLORS = [["#222429", "흑연"], ["#2b5fb8", "파랑"], ["#c43b35", "빨강"], ["#2f7d4f", "초록"]];
   const HL_COLORS = [["#ffd43b", "노랑"], ["#8ce99a", "연두"], ["#74c0fc", "하늘"], ["#faa2c1", "분홍"]];
   // pen = 만년필 (width follows pressure), ball = 볼펜 (even line), pencil = 연필 (soft see-through graphite, darker when pressed)
   const LINES = ["pen", "ball", "pencil"], KINDS = LINES.concat("hl");
   const COLORS = { pen: PEN_COLORS, ball: PEN_COLORS, pencil: PENCIL_COLORS, hl: HL_COLORS };
-  const SIZES = { pen: [2.2, 3.6, 6], ball: [1.6, 2.4, 3.4], pencil: [1.5, 2.3, 3.4], hl: [16, 24, 34], eraser: [6, 14, 30] }; // page units (page is 1000 wide)
+  const SIZES = { pen: [2.2, 3.6, 6], ball: [1.6, 2.4, 3.4], pencil: [1.9, 2.8, 4.2], hl: [16, 24, 34], eraser: [6, 14, 30] }; // page units (page is 1000 wide)
   const PAPERS = [["plain", "무지"], ["lined", "줄"], ["grid", "모눈"]];
   const HEX = /^#[0-9a-f]{6}$/i;
 
@@ -4932,7 +4932,7 @@
   // ---- drawing ----
   const clamp01 = (p) => Math.min(1, Math.max(0, p));
   const WIDTH = { // pressure → width factor
-    pen: (p) => 0.3 + 1.5 * Math.pow(clamp01(p), 0.75), // 만년필: thin when light, broad when pressed
+    pen: (p) => 0.4 + 1.3 * Math.pow(clamp01(p), 0.7),  // 만년필: thin when light, broad when pressed
     ball: (p) => 0.85 + 0.3 * clamp01(p),                // 볼펜: almost the same width throughout
     pencil: (p) => 0.8 + 0.35 * clamp01(p),              // 연필: thin, a little wider (and darker) when pressed
   };
@@ -4953,7 +4953,7 @@
     }
   }
   // Shading for 연필: see-through graphite, darker when pressed (the whole line, by its average pressure).
-  const pencilAlpha = (p, n) => { let t = 0; for (let i = 0; i < n; i++) t += clamp01(p[i * 3 + 2]); return 0.5 + 0.45 * (t / n); };
+  const pencilAlpha = (p, n) => { let t = 0; for (let i = 0; i < n; i++) t += clamp01(p[i * 3 + 2]); return 0.86 + 0.14 * (t / n); };
   // ...and a soft paper tooth: the graphite is filled through a fine, smooth (not on/off) speckle that
   // sits on the page, so the line looks drawn on paper while its edges stay clean. Same every time.
   const TOOTH_PX = 96, TOOTH_SCALE = 0.5;
@@ -4986,7 +4986,7 @@
       const r = parseInt(color.slice(1, 3), 16), gr = parseInt(color.slice(3, 5), 16), b = parseInt(color.slice(5, 7), 16);
       for (let i = 0; i < toothNoise.length; i++) {
         img.data[i * 4] = r; img.data[i * 4 + 1] = gr; img.data[i * 4 + 2] = b;
-        img.data[i * 4 + 3] = Math.round(255 * (0.3 + 0.7 * Math.pow(toothNoise[i], 0.7)));
+        img.data[i * 4 + 3] = Math.round(255 * (0.72 + 0.28 * Math.pow(toothNoise[i], 0.7)));
       }
       tg.putImageData(img, 0, 0);
       toothTiles.set(color, tile);
@@ -5002,11 +5002,11 @@
   // A highlighter line: one see-through path of even width.
   // Evens out the tiny tremble of a hand (and of the pen's sensor) before the outline is drawn:
   // each point moves a little toward its neighbours, ends stay put. The stored points stay as written.
-  function steady(p) {
+  function steady(p, passes) {
     const n = p.length / 3;
     if (n < 3) return p;
     let a = p.slice();
-    for (let pass = 0; pass < 2; pass++) {
+    for (let pass = 0; pass < passes; pass++) {
       const b = a.slice();
       for (let i = 1; i < n - 1; i++) {
         b[i * 3] = (a[i * 3 - 3] + 2 * a[i * 3] + a[i * 3 + 3]) / 4;
@@ -5017,7 +5017,8 @@
     return a;
   }
   function drawStroke(g, s, extra) {
-    const p = steady(extra && extra.length ? s.pts.concat(extra) : s.pts), n = p.length / 3;
+    const pen = s.t === "pen";
+    const p = steady(extra && extra.length ? s.pts.concat(extra) : s.pts, pen ? 3 : 2), n = p.length / 3;
     if (!n) return;
     g.lineCap = "round"; g.lineJoin = "round"; g.strokeStyle = s.c; g.fillStyle = s.c;
     if (s.t === "hl") {
@@ -5030,9 +5031,30 @@
       g.restore();
       return;
     }
-    const wf = WIDTH[s.t] || WIDTH.pen, raw = [], rad = [];
-    for (let i = 0; i < n; i++) raw.push(Math.max(0.35, s.w * wf(p[i * 3 + 2]) / 2));
-    for (let i = 0; i < n; i++) rad.push((raw[Math.max(0, i - 1)] + 2 * raw[i] + raw[Math.min(n - 1, i + 1)]) / 4); // no sudden jumps in width
+    const wf = WIDTH[s.t] || WIDTH.pen;
+    let rad = [];
+    for (let i = 0; i < n; i++) rad.push(Math.max(0.35, s.w * wf(p[i * 3 + 2]) / 2));
+    // No sudden jumps in width. The 만년필 swells and thins gradually, the way ink does.
+    for (let pass = pen ? 6 : 1; pass > 0; pass--) {
+      const b = rad.slice();
+      for (let i = 0; i < n; i++) b[i] = (rad[Math.max(0, i - 1)] + 2 * rad[i] + rad[Math.min(n - 1, i + 1)]) / 4;
+      rad = b;
+    }
+    // ...and it comes in a little fine and leaves in a point. The far end is only drawn to a point
+    // once the line is finished (s.live: still being written).
+    if (pen && n > 2) {
+      const cum = [0];
+      for (let i = 1; i < n; i++) cum.push(cum[i - 1] + Math.hypot(p[i * 3] - p[i * 3 - 3], p[i * 3 + 1] - p[i * 3 - 2]));
+      const total = cum[n - 1], tip = Math.min(s.w * 3.5, total * 0.4), ease = (t) => t * (2 - t);
+      if (tip > 0.5) {
+        for (let i = 0; i < n; i++) {
+          let f = 1;
+          if (cum[i] < tip) f *= 0.55 + 0.45 * ease(cum[i] / tip);
+          if (!s.live && total - cum[i] < tip) f *= 0.3 + 0.7 * ease((total - cum[i]) / tip);
+          rad[i] = Math.max(0.3, rad[i] * f);
+        }
+      }
+    }
     g.save();
     if (s.t === "pencil") { g.globalAlpha = pencilAlpha(p, n); g.fillStyle = tooth(g, s.c); g.imageSmoothingEnabled = true; }
     g.beginPath();
@@ -5058,6 +5080,14 @@
       g.lineTo(R[0], R[1]);
       g.arc(p[0], p[1], rad[0], ang[0] + Math.PI, ang[0], true); // round start
       g.closePath();
+      // Where the line turns sharply the two edges can't follow it (they'd leave a nick or a gap):
+      // a round joint fills the corner. Drawn the same way round as the outline, so the two add up.
+      for (let i = 1; i < n - 1; i++) {
+        const a = Math.max(0, i - 2), b = Math.min(n - 1, i + 2);
+        const ax = p[i * 3] - p[a * 3], ay = p[i * 3 + 1] - p[a * 3 + 1], bx = p[b * 3] - p[i * 3], by = p[b * 3 + 1] - p[i * 3 + 1];
+        const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+        if (la && lb && (ax * bx + ay * by) / (la * lb) < 0.9) { g.moveTo(p[i * 3] + rad[i], p[i * 3 + 1]); g.arc(p[i * 3], p[i * 3 + 1], rad[i], 0, Math.PI * 2, true); }
+      }
     }
     g.fill("nonzero");
     g.restore();
@@ -5184,6 +5214,14 @@
       // also take over the pencil or a palm; drawing and moving use pointer events only.
       const noTouch = (e) => { if (e.cancelable) e.preventDefault(); };
       for (const t of ["touchstart", "touchmove", "touchend"]) stage.addEventListener(t, noTouch, { passive: false });
+      // Nothing is touching the glass any more: forget every touch, in case the end of one was
+      // missed (a touch left behind would count as a finger that never moves, and spoil the next pinch).
+      const allUp = (e) => {
+        if (!e.touches || e.touches.length) return;
+        palms.clear();
+        if (fingers.size && !(drawing && drawing.finger)) { fingers.clear(); gesture = null; render(true); }
+      };
+      for (const t of ["touchend", "touchcancel"]) stage.addEventListener(t, allUp);
       root.addEventListener("selectstart", (e) => e.preventDefault());
       const vg = view.getContext("2d"), lg = live.getContext("2d", { desynchronized: true }) || live.getContext("2d");
 
@@ -5352,7 +5390,7 @@
       }
       function begin(e, finger) {
         if (prefs.tool === "eraser") { drawing = { id: e.pointerId, erase: true, base: st, last: null, finger }; eraseTo(e); return; }
-        drawing = { id: e.pointerId, finger, lastP: null, pred: null, s: { t: prefs.tool, c: curColor(), w: curSize(), pts: [] } };
+        drawing = { id: e.pointerId, finger, lastP: null, pred: null, s: { t: prefs.tool, c: curColor(), w: curSize(), pts: [], live: true } };
         addPoint(e);
         frame();
       }
@@ -5362,6 +5400,7 @@
         if (!d) return;
         if (d.erase) { if (st !== d.base) { const next = st; st = d.base; pushState(next); } frame(); return; }
         const s = d.s;
+        s.live = false;
         s.pts = resample(s.pts, 4);
         let h = st.h;
         const bottom = box(s)[3];
@@ -5382,12 +5421,32 @@
       // are actually moving (the two that travelled furthest). A hand lying still on the glass is
       // left out, so it can't turn a pinch into a jumble.
       function pick() {
-        const all = [...fingers.values()];
+        const all = [...fingers.values()].filter((f) => !f.soft);
         if (all.length < 2) return all;
         if (all.length === 2 && Math.abs(all[0].t - all[1].t) < 400) return all;
         const far = (f) => Math.hypot(f.x - f.sx, f.y - f.sy);
         const moved = all.filter((f) => far(f) > 10).sort((a, b) => far(b) - far(a));
         return moved.length ? moved.slice(0, 2) : all.slice(0, 1);
+      }
+      // "How far has it moved" counts from the last time a touch came or went, so a hand that crept
+      // along a while ago doesn't pass for a moving finger now.
+      function rebase() { for (const f of fingers.values()) { f.sx = f.x; f.sy = f.y; } }
+      // A touch that might be a palm (soft: it landed right after the pen lifted, or is very wide) is
+      // left out until it proves to be a finger: it and another touch move apart or together, as in
+      // a pinch. The parts of a resting hand keep their distance from each other.
+      function promote() {
+        const all = [...fingers.values()];
+        let any = false;
+        for (const a of all) {
+          if (!a.soft) continue;
+          for (const b of all) {
+            if (b === a) continue;
+            const d0 = Math.hypot(a.sx - b.sx, a.sy - b.sy), d1 = Math.hypot(a.x - b.x, a.y - b.y);
+            if (Math.abs(d1 - d0) > 20 && Math.abs(d1 - d0) > d0 * 0.1) { a.soft = b.soft = false; a.t = b.t = Date.now(); any = true; }
+          }
+        }
+        if (any) { rebase(); startGesture(); }
+        return any;
       }
       function startGesture() {
         const ps = pick();
@@ -5426,10 +5485,8 @@
           // A palm that touched down first (before the pen was ever seen) may have started a line.
           if (drawing && drawing.finger) { palms.add(drawing.id); if (drawing.erase) finish(); else cancelStroke(); }
         }
-        // A palm: a touch that lands while the pen is writing or just after it lifts (the hand
-        // settling between strokes), or a very large contact. Kept narrow on purpose: a finger taken
-        // for a palm does nothing at all, and a hand that lies still is left out by pick() anyway.
-        if (finger && prefs.pen && ((drawing && !drawing.finger) || Date.now() - penUpAt < 350 || e.width > 120 || e.height > 120)) {
+        // A palm for sure: a touch that lands while the pen is writing. Ignored until it lifts.
+        if (finger && prefs.pen && drawing && !drawing.finger) {
           palms.add(e.pointerId);
           return;
         }
@@ -5438,9 +5495,13 @@
           // finger turns a finger stroke into moving / zooming.
           if (drawing && drawing.finger) {
             if (drawing.erase) finish(); else cancelStroke();
-            for (const f of fingers.values()) { f.sx = f.x; f.sy = f.y; f.t = Date.now(); } // the drawing finger now counts from here
+            for (const f of fingers.values()) f.t = Date.now(); // the drawing finger now counts from here
           }
           track(e);
+          // Maybe a palm: it lands just after the pen lifts (the hand settling between strokes) or is
+          // very wide. It does nothing unless it turns out to be part of a pinch (see promote()).
+          if (prefs.pen && (Date.now() - penUpAt < 350 || e.width > 120 || e.height > 120)) fingers.get(e.pointerId).soft = true;
+          rebase();
           capture(e.pointerId);
           startGesture();
           return;
@@ -5455,7 +5516,7 @@
         if (palms.has(e.pointerId)) return;
         if (fingers.has(e.pointerId) && !(drawing && drawing.id === e.pointerId)) {
           track(e);
-          moveGesture();
+          if (!promote()) moveGesture();
           return;
         }
         if (!drawing || drawing.id !== e.pointerId) return;
@@ -5472,7 +5533,7 @@
         if (palms.delete(e.pointerId)) return;
         if (e.pointerType === "pen") penUpAt = Date.now();
         if (drawing && drawing.id === e.pointerId) { fingers.delete(e.pointerId); finish(); return; }
-        if (fingers.delete(e.pointerId)) { startGesture(); if (!fingers.size) render(true); }
+        if (fingers.delete(e.pointerId)) { rebase(); startGesture(); if (!fingers.size) render(true); }
       };
       live.addEventListener("pointerup", up);
       live.addEventListener("pointercancel", up);
@@ -5550,7 +5611,7 @@
 
       renderBar();
       hint();
-      if (!ro) resize();
+      resize(); // right away: the size observer only reports once the page is next drawn
     });
   }
 
