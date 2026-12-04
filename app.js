@@ -3497,6 +3497,17 @@
     if (!last || y <= last.getBoundingClientRect().bottom) return null;
     return inkBlank(last) ? { line: last } : { after: last };
   }
+  // Nothing but empty lines after it: the line is the end of the memo.
+  const inkAtEnd = (line) => { for (let n = line.nextElementSibling; n; n = n.nextElementSibling) if (!inkBlank(n)) return false; return true; };
+  // iPadOS Scribble turns what a pencil writes into typed text wherever it finds something to type
+  // into under the pencil, and a web page has no switch for it. So the memo is nothing to type into
+  // from the moment a pencil starts a page until the page is closed.
+  let inkHeld = false;
+  function inkHold(on) {
+    if (on === inkHeld) return;
+    inkHeld = on;
+    editor.setAttribute("contenteditable", on ? "false" : "true");
+  }
   // A pencil that lands below the open page, with nothing but empty lines in between, goes on with it.
   function inkReach(L, e) {
     const t = e.target;
@@ -3515,25 +3526,31 @@
     let line = spot.line;
     if (!line) { line = document.createElement("div"); if (spot.after) spot.after.after(line); else editor.appendChild(line); }
     const img = spot.img || null;
-    if (!img) line.replaceChildren(); // the page takes the place of the empty line's <br>
-    line.classList.add("ink-on");
+    inkHold(true);
     const fb = $("fmt-bar");
     inkDock.style.top = fb.offsetTop + "px";
     inkDock.style.height = fb.offsetHeight + "px";
     inkDock.hidden = false;
+    const height = img ? img.getBoundingClientRect().height : 0;
+    // From here until the page's own element is in the line, the line is empty (its picture no
+    // longer takes up room). Nothing may ask how big anything is in between: a memo scrolled to
+    // its end would be measured too short, and jump under the pencil.
+    if (!img) line.replaceChildren(); // the page takes the place of the empty line's <br>
+    line.classList.add("ink-on");
     const L = inkLive = { s: null, line, img, memoId: currentId, lock: photoNeedsLock(memos.find((x) => x.id === currentId)), made: [], gone: false, madeLine: !spot.line };
     const data = img ? Promise.resolve(api.getImage(img.dataset.img)).then(async (raw) => {
       if (raw && (await isLockedBlob(raw))) raw = await unsealPhoto(raw);
       return raw ? window.KeepsakeInk.read(raw) : null;
     }) : null;
-    L.s = window.KeepsakeInk.inline({
+    try { L.s = window.KeepsakeInk.inline({
       line, dock: inkDock, surface: editor, scroller: editor, data, start: ev || null, tap: !!ev && !img,
-      height: img ? img.getBoundingClientRect().height : 0,
+      height,
+      fill: () => inkAtEnd(line),
       reach: (e) => inkReach(L, e),
       save: (blob) => inkSave(L, blob),
       closed: (why, info, saved) => inkClosed(L, why, info, saved),
       say: flashMeta,
-    });
+    }); } catch (e) { inkLive = null; inkDock.hidden = true; line.classList.remove("ink-on"); inkHold(false); throw e; }
     if (!ev) line.scrollIntoView({ block: "nearest" });
   }
   // The page as it is now (null: nothing on it). Stored as a new picture, which the memo then shows.
@@ -3561,6 +3578,7 @@
   function inkClosed(L, why, info, saved) {
     if (inkLive === L) inkLive = null;
     inkDock.hidden = true;
+    inkHold(false);
     const here = () => currentId === L.memoId && editor.contains(L.line);
     const fin = saved.then(async () => {
       L.line.classList.remove("ink-on");
@@ -3651,8 +3669,9 @@
   // starting Scribble with that touch. A finger or a mouse keeps its usual meaning there.
   editor.addEventListener("touchstart", (e) => {
     if (inkLive || !e.cancelable) return;
-    for (const t of e.changedTouches) if (t.touchType === "stylus" && inkSpot(t.target, t.clientY)) { e.preventDefault(); return; }
+    for (const t of e.changedTouches) if (t.touchType === "stylus" && inkSpot(t.target, t.clientY)) { e.preventDefault(); inkHold(true); return; }
   }, { passive: false });
+  for (const t of ["touchend", "touchcancel"]) editor.addEventListener(t, () => { if (!inkLive) inkHold(false); }); // (no page came of it)
   editor.addEventListener("pointerdown", (e) => {
     if (e.pointerType !== "pen" || inkLive || e.button > 0) return;
     const spot = inkSpot(e.target, e.clientY);
@@ -5367,6 +5386,7 @@
   //   start    the pointerdown that began it (the line is drawn from there)
   //   tap      true: a mere tap with that pointer closes the page again
   //   save(png or null) → promise   the page as it is now (null: nothing on it)
+  //   fill()                        true while the page is the last thing in the memo (see sheet())
   //   closed(why, info, saved)      it was closed; `saved` resolves once the last save is done
   //   say(text)
   // Returns { end(why) → promise }.
@@ -5469,10 +5489,31 @@
     }
     // In the memo, the page shows down to a little below the writing (ROOM: empty paper to go on
     // writing on), and gets longer as it fills up. It doesn't get shorter again while it is open.
-    const ROOM = 320;
+    // The last thing in the memo (o.fill()) is a sheet of paper: it shows down to the bottom of the
+    // screen from the start, and stays most of a screen ahead of the writing. (Not where one finger
+    // draws and there is no pencil: a page as large as the screen leaves nowhere to move the memo.)
+    const ROOM = 320, FOOT = 8; // FOOT: px left free under a sheet, besides the memo's own margin at its end
     let visH = 360;
     const inkBottom = () => { let b = 0; for (const s of st.s) b = Math.max(b, box(s)[3]); return b; };
-    const grow = () => { visH = Math.min(st.h, Math.max(visH, Math.ceil(inkBottom() + ROOM))); };
+    const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+    function sheet() {
+      if (!inl || !o.fill || (coarse && !prefs.pen) || !o.fill()) return null;
+      const w = stage.clientWidth, sc = o.scroller.getBoundingClientRect();
+      if (!w || !sc.height) return null;
+      // (Down to where the memo's last line could end without the memo having to be scrolled.)
+      const foot = FOOT + (parseFloat(getComputedStyle(o.scroller).paddingBottom) || 0);
+      return { to: (sc.bottom - foot - stage.getBoundingClientRect().top) * W / w, room: Math.max(ROOM, 0.6 * sc.height * W / w) };
+    }
+    // Shows the page this far down (page units), making the page itself longer if it has to be.
+    // Longer is not a step of its own: every step of the history gets the length.
+    function showTo(units) {
+      visH = Math.max(visH, Math.min(MAX_H, Math.ceil(units)));
+      if (pending) return; // (how long it is isn't known yet: done once its strokes are here)
+      let h = st.h;
+      while (h < visH && h < MAX_H) h = Math.min(MAX_H, h + GROW);
+      for (const x of hist) if (x.h < h) { x.h = h; if (x === st) needPage = true; }
+    }
+    const grow = () => { const sh = sheet(); showTo(Math.max(inkBottom() + (sh ? sh.room : ROOM), sh ? sh.to : 0)); };
     // Writing near the end: the page itself grows.
     const lengthFor = (h, bottom) => { while (bottom > h - (inl ? ROOM + 40 : 160) && h < MAX_H) h = Math.min(MAX_H, h + GROW); return h; };
 
@@ -5695,14 +5736,7 @@
       if (e.clientY <= r.bottom || e.clientX < r.left || e.clientX > r.right) return false;
       const y = (e.clientY - r.top) / z;
       if (y + 40 > MAX_H) return false;
-      const h = lengthFor(st.h, y);
-      if (h !== st.h) { // (the page as it is, only longer: not a step of its own)
-        const same = handed === st;
-        st = hist[at] = { h, paper: st.paper, s: st.s };
-        if (same) handed = st;
-        needPage = true;
-      }
-      visH = Math.min(st.h, Math.max(visH, Math.ceil(y + ROOM)));
+      showTo(y + ROOM);
       resize();
       return true;
     }
@@ -6028,18 +6062,20 @@
     on(document, "click", (e) => {
       const t = e.target;
       if (stage.contains(t) || bar.contains(t) || (t.closest && t.closest("#ask"))) return;
-      end(surface.contains(t) ? "outside" : "away");
+      if (surface.contains(t)) end("outside", { x: e.clientX, y: e.clientY });
+      else end("away");
     }, true);
     on(document, "visibilitychange", () => { if (document.hidden) hand(); });
     on(window, "pagehide", hand);
     const w0 = stage.clientWidth || 0;
+    if (o.start && o.start.pointerType === "pen" && !prefs.pen) { prefs.pen = true; savePrefs(prefs); }
     if (w0 && o.height) visH = Math.max(visH, Math.ceil(o.height * W / w0));
-    if (w0 && o.start) {
-      const y = (o.start.clientY - stage.getBoundingClientRect().top) * W / w0; // the pen landed this far down
-      if (!pending) st.h = lengthFor(st.h, y);
-      visH = Math.max(visH, Math.ceil(y + ROOM));
+    {
+      const sh = sheet();
+      let to = sh ? sh.to : 0;
+      if (w0 && o.start) to = Math.max(to, (o.start.clientY - stage.getBoundingClientRect().top) * W / w0 + ROOM); // the pen landed this far down
+      showTo(to);
     }
-    if (!pending) visH = Math.min(visH, st.h);
     if (pending) {
       loaded = Promise.resolve(o.data).catch(() => null).then((data) => {
         if (!data) { pending = false; end("unreadable"); return false; }
@@ -6052,7 +6088,7 @@
         if (mine.length) { hist.push({ h: lengthFor(base.h, b), paper: base.paper, s: base.s.concat(mine) }); at = 1; st = hist[1]; }
         if (drawing && drawing.erase) drawing.base = st;
         needPage = true;
-        if (!closed) { visH = Math.min(visH, st.h); grow(); sizedW = 0; resize(); renderBar(); if (mine.length) saveSoon(); }
+        if (!closed) { grow(); sizedW = 0; resize(); renderBar(); if (mine.length) saveSoon(); }
         return true;
       });
     }
@@ -6060,7 +6096,6 @@
     if (o.start && w0) {
       const e = o.start;
       rect = stage.getBoundingClientRect();
-      if (e.pointerType === "pen" && !prefs.pen) { prefs.pen = true; savePrefs(prefs); }
       capture(e.pointerId);
       begin(e, e.pointerType === "touch");
       if (drawing && !drawing.erase) drawing.first = true;
