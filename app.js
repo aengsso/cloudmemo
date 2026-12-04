@@ -4811,7 +4811,7 @@
   const PEN_COLORS = [["#1d2230", "검정"], ["#1f4fbf", "파랑"], ["#d1342f", "빨강"], ["#24854a", "초록"]];
   const PENCIL_COLORS = [["#3d424c", "흑연"], ["#2b5fb8", "파랑"], ["#c43b35", "빨강"], ["#2f7d4f", "초록"]];
   const HL_COLORS = [["#ffd43b", "노랑"], ["#8ce99a", "연두"], ["#74c0fc", "하늘"], ["#faa2c1", "분홍"]];
-  // pen = 만년필 (width follows pressure), ball = 볼펜 (even line), pencil = 연필 (grainy, darker when pressed)
+  // pen = 만년필 (width follows pressure), ball = 볼펜 (even line), pencil = 연필 (soft see-through graphite, darker when pressed)
   const LINES = ["pen", "ball", "pencil"], KINDS = LINES.concat("hl");
   const COLORS = { pen: PEN_COLORS, ball: PEN_COLORS, pencil: PENCIL_COLORS, hl: HL_COLORS };
   const SIZES = { pen: [2.2, 3.6, 6], ball: [1.6, 2.4, 3.4], pencil: [2.4, 3.6, 5.5], hl: [16, 24, 34], eraser: [6, 14, 30] }; // page units (page is 1000 wide)
@@ -4934,54 +4934,8 @@
   const WIDTH = { // pressure → width factor
     pen: (p) => 0.3 + 1.5 * Math.pow(clamp01(p), 0.75), // 만년필: thin when light, broad when pressed
     ball: (p) => 0.85 + 0.3 * clamp01(p),                // 볼펜: almost the same width throughout
-    pencil: (p) => 0.7 + 0.6 * clamp01(p),               // 연필: a little wider when pressed
+    pencil: (p) => 0.75 + 0.45 * clamp01(p),             // 연필: a little wider (and darker) when pressed
   };
-  // 연필 grain: the line is filled with a fixed speckle (like graphite catching on paper). Pressing
-  // harder fills in more of the speckle. The speckle is the same every time (seeded), sits on the page
-  // (not on the line), and each denser level includes the lighter ones, so pieces that overlap don't
-  // darken.
-  const GRAIN = [0.38, 0.55, 0.72, 0.88], GRAIN_PX = 128, GRAIN_SCALE = 0.45;
-  const grainLevel = (p) => (p < 0.25 ? 0 : p < 0.45 ? 1 : p < 0.7 ? 2 : 3);
-  const grainNoise = (() => {
-    let a = 0x6b657073; // mulberry32
-    const rnd = () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-    const n = GRAIN_PX * GRAIN_PX, white = new Float32Array(n), out = new Float32Array(n);
-    for (let i = 0; i < n; i++) white[i] = rnd();
-    // A light blur along one diagonal gives the grain a slight drawn-on direction instead of plain static.
-    for (let y = 0; y < GRAIN_PX; y++) for (let x = 0; x < GRAIN_PX; x++) {
-      const at = (dx, dy) => white[((y + dy + GRAIN_PX) % GRAIN_PX) * GRAIN_PX + ((x + dx + GRAIN_PX) % GRAIN_PX)];
-      out[y * GRAIN_PX + x] = at(0, 0) * 0.6 + (at(1, -1) + at(-1, 1)) * 0.2;
-    }
-    // Spread the values evenly over 0..1 so the GRAIN levels mean "this share of the speckle is filled".
-    const order = Array.from(out.keys()).sort((i, j) => out[i] - out[j]);
-    order.forEach((i, r) => { out[i] = r / n; });
-    return out;
-  })();
-  const grainTiles = new Map(), grainPatterns = new WeakMap();
-  function grain(g, color, level) {
-    let per = grainPatterns.get(g);
-    if (!per) grainPatterns.set(g, (per = new Map()));
-    const key = color + level;
-    let pat = per.get(key);
-    if (pat) return pat;
-    let tile = grainTiles.get(key);
-    if (!tile) {
-      tile = document.createElement("canvas");
-      tile.width = tile.height = GRAIN_PX;
-      const tg = tile.getContext("2d"), img = tg.createImageData(GRAIN_PX, GRAIN_PX);
-      const r = parseInt(color.slice(1, 3), 16), gr = parseInt(color.slice(3, 5), 16), b = parseInt(color.slice(5, 7), 16);
-      for (let i = 0; i < grainNoise.length; i++) {
-        img.data[i * 4] = r; img.data[i * 4 + 1] = gr; img.data[i * 4 + 2] = b;
-        img.data[i * 4 + 3] = grainNoise[i] < GRAIN[level] ? 255 : 0;
-      }
-      tg.putImageData(img, 0, 0);
-      grainTiles.set(key, tile);
-    }
-    pat = g.createPattern(tile, "repeat");
-    try { pat.setTransform(new DOMMatrix([GRAIN_SCALE, 0, 0, GRAIN_SCALE, 0, 0])); } catch (e) {}
-    per.set(key, pat);
-    return pat;
-  }
   function drawPaper(g, h, paper) {
     g.fillStyle = "#fff";
     g.fillRect(0, 0, W, h);
@@ -4998,11 +4952,30 @@
       g.stroke();
     }
   }
-  // A pen, ballpoint or pencil line: small curved pieces through the midpoints, each as wide as the
-  // pressure there (a pencil piece also as dense). A highlighter line: one see-through path of even
-  // width (so it doesn't darken where it overlaps itself).
+  // Shading for 연필: see-through graphite, darker when pressed (the whole line, by its average pressure).
+  const pencilAlpha = (p, n) => { let t = 0; for (let i = 0; i < n; i++) t += clamp01(p[i * 3 + 2]); return 0.45 + 0.5 * (t / n); };
+  // A pen, ballpoint or pencil line is one filled outline: its two edges run alongside the points at
+  // half the width there, joined by round ends and drawn with smooth curves. So the line stays clean
+  // at any zoom (no steps where the width changes) and see-through ink doesn't darken on itself.
+  // A highlighter line: one see-through path of even width.
+  // Evens out the tiny tremble of a hand (and of the pen's sensor) before the outline is drawn:
+  // each point moves a little toward its neighbours, ends stay put. The stored points stay as written.
+  function steady(p) {
+    const n = p.length / 3;
+    if (n < 3) return p;
+    let a = p.slice();
+    for (let pass = 0; pass < 2; pass++) {
+      const b = a.slice();
+      for (let i = 1; i < n - 1; i++) {
+        b[i * 3] = (a[i * 3 - 3] + 2 * a[i * 3] + a[i * 3 + 3]) / 4;
+        b[i * 3 + 1] = (a[i * 3 - 2] + 2 * a[i * 3 + 1] + a[i * 3 + 4]) / 4;
+      }
+      a = b;
+    }
+    return a;
+  }
   function drawStroke(g, s, extra) {
-    const p = extra && extra.length ? s.pts.concat(extra) : s.pts, n = p.length / 3;
+    const p = steady(extra && extra.length ? s.pts.concat(extra) : s.pts), n = p.length / 3;
     if (!n) return;
     g.lineCap = "round"; g.lineJoin = "round"; g.strokeStyle = s.c; g.fillStyle = s.c;
     if (s.t === "hl") {
@@ -5015,23 +4988,37 @@
       g.restore();
       return;
     }
-    const wf = WIDTH[s.t] || WIDTH.pen, wa = (i) => s.w * wf(p[i * 3 + 2]);
-    const pencil = s.t === "pencil";
-    if (pencil) { g.save(); g.imageSmoothingEnabled = false; } // crisp speckle; smoothing would blur it into a flat grey
-    const ink = (i) => { if (pencil) g.strokeStyle = g.fillStyle = grain(g, s.c, grainLevel(p[i * 3 + 2])); };
-    if (n === 1) { ink(0); g.beginPath(); g.arc(p[0], p[1], wa(0) / 2, 0, Math.PI * 2); g.fill(); }
+    const wf = WIDTH[s.t] || WIDTH.pen, raw = [], rad = [];
+    for (let i = 0; i < n; i++) raw.push(Math.max(0.35, s.w * wf(p[i * 3 + 2]) / 2));
+    for (let i = 0; i < n; i++) rad.push((raw[Math.max(0, i - 1)] + 2 * raw[i] + raw[Math.min(n - 1, i + 1)]) / 4); // no sudden jumps in width
+    g.save();
+    if (s.t === "pencil") g.globalAlpha = pencilAlpha(p, n);
+    g.beginPath();
+    if (n === 1) g.arc(p[0], p[1], rad[0], 0, Math.PI * 2);
     else {
-      let sx = p[0], sy = p[1];
-      for (let i = 1; i < n - 1; i++) {
-        const ex = (p[i * 3] + p[i * 3 + 3]) / 2, ey = (p[i * 3 + 1] + p[i * 3 + 4]) / 2;
-        g.lineWidth = wa(i); ink(i);
-        g.beginPath(); g.moveTo(sx, sy); g.quadraticCurveTo(p[i * 3], p[i * 3 + 1], ex, ey); g.stroke();
-        sx = ex; sy = ey;
+      const L = [], R = [], ang = [];
+      for (let i = 0; i < n; i++) {
+        // direction from a couple of points on each side, so a shaky hand doesn't make the edges wobble
+        const a = Math.max(0, i - 2), b = Math.min(n - 1, i + 2);
+        let tx = p[b * 3] - p[a * 3], ty = p[b * 3 + 1] - p[a * 3 + 1];
+        const len = Math.hypot(tx, ty) || 1;
+        tx /= len; ty /= len;
+        const nx = -ty, ny = tx, r = rad[i];
+        L.push(p[i * 3] + nx * r, p[i * 3 + 1] + ny * r);
+        R.push(p[i * 3] - nx * r, p[i * 3 + 1] - ny * r);
+        ang.push(Math.atan2(ny, nx));
       }
-      g.lineWidth = wa(n - 1); ink(n - 1);
-      g.beginPath(); g.moveTo(sx, sy); g.lineTo(p[n * 3 - 3], p[n * 3 - 2]); g.stroke();
+      g.moveTo(L[0], L[1]);
+      for (let i = 1; i < n - 1; i++) g.quadraticCurveTo(L[i * 2], L[i * 2 + 1], (L[i * 2] + L[i * 2 + 2]) / 2, (L[i * 2 + 1] + L[i * 2 + 3]) / 2);
+      g.lineTo(L[n * 2 - 2], L[n * 2 - 1]);
+      g.arc(p[n * 3 - 3], p[n * 3 - 2], rad[n - 1], ang[n - 1], ang[n - 1] - Math.PI, true); // round end
+      for (let i = n - 2; i > 0; i--) g.quadraticCurveTo(R[i * 2], R[i * 2 + 1], (R[i * 2] + R[i * 2 - 2]) / 2, (R[i * 2 + 1] + R[i * 2 - 1]) / 2);
+      g.lineTo(R[0], R[1]);
+      g.arc(p[0], p[1], rad[0], ang[0] + Math.PI, ang[0], true); // round start
+      g.closePath();
     }
-    if (pencil) g.restore();
+    g.fill("nonzero");
+    g.restore();
   }
   function box(s) { // [minX, minY, maxX, maxY] including the line width
     if (!s.bb) {
@@ -5145,6 +5132,17 @@
       document.body.appendChild(root);
       const q = (s) => root.querySelector(s);
       const stage = q(".ink-stage"), view = q(".ink-view"), live = q(".ink-live"), hintEl = q(".ink-hint");
+      // iPad: while the memo behind keeps focus, a resting palm counts as a long press on its text,
+      // which brings up the keyboard and the text menu (붙여넣기 · 선택 · 전체 선택 · 포맷) and
+      // cuts the line short. The caller keeps its own copy of the caret.
+      const before = document.activeElement;
+      if (before && before !== document.body && typeof before.blur === "function") before.blur();
+      try { const s = window.getSelection(); if (s) s.removeAllRanges(); } catch (e) {}
+      // Safari's own touch handling (long-press menu, magnifier, Scribble, double-tap zoom) would
+      // also take over the pencil or a palm; drawing and moving use pointer events only.
+      const noTouch = (e) => { if (e.cancelable) e.preventDefault(); };
+      for (const t of ["touchstart", "touchmove", "touchend"]) stage.addEventListener(t, noTouch, { passive: false });
+      root.addEventListener("selectstart", (e) => e.preventDefault());
       const vg = view.getContext("2d"), lg = live.getContext("2d", { desynchronized: true }) || live.getContext("2d");
 
       // ---- camera: z = screen px per page unit, (ox, oy) = page point at the top-left corner ----
@@ -5364,6 +5362,8 @@
           // The pen wins over a hand already on the glass: those touches stop moving the page.
           for (const id of fingers.keys()) palms.add(id);
           fingers.clear(); gesture = null;
+          // A palm that touched down first (before the pen was ever seen) may have started a line.
+          if (drawing && drawing.finger) { palms.add(drawing.id); if (drawing.erase) finish(); else cancelStroke(); }
         }
         if (finger && prefs.pen && ((drawing && !drawing.finger) || Date.now() - penUpAt < 700 || e.width > 60 || e.height > 60)) {
           palms.add(e.pointerId); // a palm resting while (or right after) writing
