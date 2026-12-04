@@ -974,10 +974,36 @@ section[data-h="tips"] .tips { margin-top: 0; }
   background: color-mix(in srgb, var(--panel) 88%, transparent); color: var(--muted); font-size: 13px; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
 }
-#editor img[data-ink] { box-shadow: 0 0 0 1px var(--line); border-radius: 6px; }
+/* 손글씨 in the memo. A page is as wide as the text (up to 820px), not the size of a photo, so it
+   reads at the size it was written. While it is open for writing, <ink-slot> (the same page, live)
+   lies over its picture on the same line, and the tools (#ink-dock) lie over the format bar. */
+#editor img[data-ink] {
+  width: 100%; max-width: min(100%, 820px); max-height: none; height: auto;
+  box-shadow: 0 0 0 1px var(--line); border-radius: 6px; background: #fff; cursor: default;
+}
+#editor > .ink-on { position: relative; }
+#editor > .ink-on > img[data-ink] { position: absolute; left: 0; top: 0; margin: 0; }
+#editor ink-slot.ink-slot {
+  display: block; position: relative; flex: none; width: 100%; max-width: 820px; margin: 6px 0;
+  border-radius: 6px; background: none; box-shadow: 0 0 0 2px var(--accent); cursor: crosshair;
+  -webkit-user-select: none; user-select: none;
+}
+#editor.inking { -webkit-touch-callout: none; }
+#ink-dock { position: absolute; left: 0; right: 0; z-index: 3; display: flex; background: var(--panel); }
+#ink-dock[hidden] { display: none; }
+#ink-dock .ink-bar {
+  flex: 1; min-width: 0; flex-wrap: nowrap; gap: 4px; padding: 0 20px 5px; background: none;
+  overflow-x: auto; scrollbar-width: none;
+}
+/* 완료 stays in reach at the right end when the tools don't fit in one row. */
+#ink-dock .ink-txt.primary { position: sticky; right: 0; box-shadow: -10px 0 0 var(--panel), 6px 0 0 var(--panel); }
+#ink-dock .ink-bar::-webkit-scrollbar { display: none; }
+#ink-dock :is(.ink-b, .ink-txt, .ink-sw, .ink-sz) { height: 34px; min-width: 34px; }
+#ink-dock .ink-txt { white-space: nowrap; }
 @media (max-width: 700px) {
   .ink-bar { gap: 2px; padding: 6px 8px; }
   .ink-grp { padding: 0 2px; }
   .ink-b, .ink-txt, .ink-sw, .ink-sz { height: 36px; min-width: 34px; }
   .ink-txt { padding: 0 8px; }
+  #ink-dock .ink-bar { padding: 0 10px 5px; }
 }

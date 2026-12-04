@@ -335,6 +335,7 @@
   }
   // body: readable text to show; stored: the memo body as saved (differs for locked memos).
   function setContent(body, stored = body) {
+    if (inkLive) inkLive.s.end("gone"); // the lines are replaced: an open handwriting page can't stay
     const frag = document.createDocumentFragment();
     if (isHTML(body)) {
       const tpl = document.createElement("template");
@@ -363,13 +364,19 @@
   // Each entry is the editor after a step; typing in a row is merged into one step.
   const TEXT_KINDS = new Set(["insertText", "insertCompositionText", "deleteContentBackward", "deleteContentForward"]);
   let hist = [], histAt = -1;
+  // The editor as the history keeps it: without a handwriting page that is open for writing
+  // (its canvases aren't part of the memo; the page's picture is).
+  function histHTML() {
+    const h = editor.innerHTML;
+    return h.includes("<ink-slot") ? h.replace(/<ink-slot[\s\S]*?<\/ink-slot>/g, "").replace(/ class="ink-on"/g, "") : h;
+  }
   function snapshot(kind) {
     const p = document.activeElement === editor ? caretPos() : null;
-    return { html: editor.innerHTML, caret: p, kind, t: Date.now() };
+    return { html: histHTML(), caret: p, kind, t: Date.now() };
   }
   function resetHistory() { hist = [snapshot("base")]; histAt = 0; }  function record(kind = "op") {
     if (histAt < 0) resetHistory();
-    const top = hist[histAt], html = editor.innerHTML;
+    const top = hist[histAt], html = histHTML();
     if (top.html === html) { top.caret = (document.activeElement === editor && caretPos()) || top.caret; return; }
     hist.length = histAt + 1; // a new change drops the redo steps
     const s = snapshot(kind);
@@ -389,7 +396,7 @@
     saveTimer = setTimeout(flush, 400);
   }
   function undo() {
-    if (!currentId || composing) return;
+    if (!currentId || composing || inkLive) return; // (an open handwriting page has its own undo)
     record(); // keep the latest typing as its own step first
     if (histAt <= 0) return;
     histAt--;
@@ -397,7 +404,7 @@
     restoreState({ ...hist[histAt], caret: hist[histAt + 1].caret || hist[histAt].caret });
   }
   function redo() {
-    if (!currentId || composing || histAt >= hist.length - 1) return;
+    if (!currentId || composing || inkLive || histAt >= hist.length - 1) return;
     histAt++;
     restoreState(hist[histAt]);
   }
@@ -525,7 +532,7 @@
   async function moveToSecret() {
     const m = memos.find((x) => x.id === currentId);
     if (!m || !(await unlockVault())) return;
-    await flush();
+    await inkSettle(); await flush();
     // The editor holds this memo, now saved. Its photos get encrypted copies.
     const { body: text, replaced } = await recastPhotos(serialize(), true);
     const enc = await encryptFor(text);
@@ -544,7 +551,7 @@
   async function leaveSecret() {
     const m = memos.find((x) => x.id === currentId);
     if (!m || !vault) return;
-    await flush();
+    await inkSettle(); await flush();
     // Decrypted text shown in the editor, now saved. Its photos get plain copies.
     const { body: text, replaced } = await recastPhotos(serialize(), false);
     await api.save(m.id, text);
@@ -565,7 +572,7 @@
       note: "비밀 메모를 모두 새 비밀번호로 다시 잠가. 다른 기기에서도 새 비밀번호로 열어야 해.",
     });
     if (!pw) return;
-    await flush();
+    await inkSettle(); await flush();
     const key = { pw, salt: "" }, replaced = [];
     for (const m of memos.filter((x) => isLocked(x.body) && bodyOf(x) != null)) {
       const r = await recastPhotos(bodyOf(m), true, { from: vault.pw, key }); // photos: new password too
@@ -788,7 +795,7 @@
   async function lockDiaryOn() {
     if (!(await unlockVault())) return;
     if (!(await askConfirm("일기를 모두 잠글까?", "비밀 폴더와 같은 비밀번호를 써. 비밀번호를 잊으면 일기를 되살릴 수 없어.", { ok: "잠그기" }))) return;
-    await flush();
+    await inkSettle(); await flush();
     const replaced = [];
     for (const m of memos.filter((x) => isDiary(x) && !isLocked(x.body) && plain(x.body).trim())) {
       const r = await recastPhotos(m.body, true); // photos: encrypted copies
@@ -808,7 +815,7 @@
   }
   async function lockDiaryOff() {
     if (!vault || !(await askConfirm("일기 잠금을 풀까?", "일기가 다시 암호화 없이 저장돼.", { ok: "풀기" }))) return;
-    await flush();
+    await inkSettle(); await flush();
     const replaced = [];
     for (const m of memos.filter((x) => isDiary(x) && isLocked(x.body))) {
       const text = bodyOf(m);
@@ -3242,7 +3249,7 @@
     if (memos.some((m) => isLocked(m.body)) && !(await unlockVault())) return;
     btn.disabled = true;
     try {
-      await flush();
+      await inkSettle(); await flush();
       say("동기화하는 중…");
       api.syncNow();
       for (let i = 0; i < 60; i++) { await new Promise((r) => setTimeout(r, 500)); if (!(await api.status()).syncing && i > 1) break; }
@@ -3447,10 +3454,21 @@
     next.scrollIntoView({ block: "nearest" });
   }
 
-  // ---------- 손글씨: the page editor is window.KeepsakeInk (end of this file) ----------
-  // The page is a PNG stored like a photo (<img data-img data-ink="1">), encrypted the same way in
-  // locked memos; editing saves a new picture under a new id (the old one is left for the cleanup).
+  // ---------- 손글씨 ----------
+  // A handwriting page is written in the memo itself, on the line where it sits (KeepsakeInk.inline,
+  // end of this file). An Apple Pencil starts one, or goes on with one, just by writing: on a page
+  // that is already there, on an empty line, or below the text. The 손글씨 button puts one at the
+  // caret (for a finger or a mouse). "크게" opens the page full screen (KeepsakeInk.open), where it
+  // can be zoomed. Stored as before: a PNG kept like a photo (<img data-img data-ink="1">),
+  // encrypted the same way in locked memos. Every save is a new picture under a new id; the ones
+  // made in between are dropped when the page is closed (the one from before stays, for undo).
   const inkConfirm = (t, n) => askConfirm(t, n, { ok: "닫기", danger: true });
+  const inkDock = Object.assign(document.createElement("div"), { id: "ink-dock", hidden: true }); // the tools, over the format bar
+  $("fmt-bar").after(inkDock);
+  let inkLive = null;              // the page open for writing: { s, line, img, memoId, lock, made, gone, madeLine }
+  let inkBusy = Promise.resolve(); // done once every page that was closed has been saved and put back
+  // Closes the page that is open (if any); resolves when nothing of it is left to save.
+  function inkSettle() { if (inkLive) inkLive.s.end("done"); return inkBusy; }
   async function storePic(blob, lock) {
     if (lock && !vault && !(await unlockVault())) throw new Error("잠금을 풀어야 저장할 수 있어");
     const id = newPhotoId();
@@ -3460,30 +3478,159 @@
     if (lock) lockedPhotos.add(id);
     return { id, url };
   }
-  async function insertInk() {
+  const inkBlank = (l) => !!l && l.nodeName === "DIV" && !l.textContent.trim() && !l.querySelector("img,hr,[data-wx]") &&
+    !blockOf(l) && !indOf(l) && !l.classList.contains("folded") && !l.classList.contains("ink-on");
+  // The line of a handwriting page that has the line to itself (only such a page is written on in place).
+  const inkLineOf = (img) => { const l = lineOf(img); return l && !l.textContent.trim() && l.querySelectorAll("img,hr").length === 1 ? l : null; };
+  // Where a pencil that lands on `target` (y: how far down the screen) writes: { line, img } on a
+  // page, { line } on an empty line, { after } below the last line. null: it doesn't write there.
+  function inkSpot(target, y) {
+    if (!canPhoto() || !currentId || photoBlocked()) return null;
+    if (!target || !editor.contains(target)) return null;
+    if (target.nodeName === "IMG") {
+      const line = target.dataset.ink === "1" ? inkLineOf(target) : null;
+      return line ? { line, img: target } : null;
+    }
+    const line = target === editor ? null : lineOf(target);
+    if (line) return inkBlank(line) ? { line } : null;
+    const last = editor.lastElementChild; // beside the lines, or below them
+    if (!last || y <= last.getBoundingClientRect().bottom) return null;
+    return inkBlank(last) ? { line: last } : { after: last };
+  }
+  // A pencil that lands below the open page, with nothing but empty lines in between, goes on with it.
+  function inkReach(L, e) {
+    const t = e.target;
+    if (!t || !editor.contains(t) || t.nodeName === "IMG") return false;
+    const line = t === editor ? null : lineOf(t);
+    if (!line) { const last = editor.lastElementChild; if (!last || e.clientY <= last.getBoundingClientRect().bottom) return false; }
+    for (let n = L.line.nextElementSibling; n; n = n.nextElementSibling) {
+      if (!inkBlank(n)) return false;
+      if (n === line) return true;
+    }
+    return !line;
+  }
+  function startInk(spot, ev) {
+    if (inkLive || !spot) return;
+    closeMenu();
+    let line = spot.line;
+    if (!line) { line = document.createElement("div"); if (spot.after) spot.after.after(line); else editor.appendChild(line); }
+    const img = spot.img || null;
+    if (!img) line.replaceChildren(); // the page takes the place of the empty line's <br>
+    line.classList.add("ink-on");
+    const fb = $("fmt-bar");
+    inkDock.style.top = fb.offsetTop + "px";
+    inkDock.style.height = fb.offsetHeight + "px";
+    inkDock.hidden = false;
+    const L = inkLive = { s: null, line, img, memoId: currentId, lock: photoNeedsLock(memos.find((x) => x.id === currentId)), made: [], gone: false, madeLine: !spot.line };
+    const data = img ? Promise.resolve(api.getImage(img.dataset.img)).then(async (raw) => {
+      if (raw && (await isLockedBlob(raw))) raw = await unsealPhoto(raw);
+      return raw ? window.KeepsakeInk.read(raw) : null;
+    }) : null;
+    L.s = window.KeepsakeInk.inline({
+      line, dock: inkDock, surface: editor, scroller: editor, data, start: ev || null, tap: !!ev && !img,
+      height: img ? img.getBoundingClientRect().height : 0,
+      reach: (e) => inkReach(L, e),
+      save: (blob) => inkSave(L, blob),
+      closed: (why, info, saved) => inkClosed(L, why, info, saved),
+      say: flashMeta,
+    });
+    if (!ev) line.scrollIntoView({ block: "nearest" });
+  }
+  // The page as it is now (null: nothing on it). Stored as a new picture, which the memo then shows.
+  async function inkSave(L, blob) {
+    if (!blob) { L.gone = true; return; }
+    const pic = await storePic(blob, L.lock);
+    L.gone = false;
+    L.made.push(pic.id);
+    if (currentId !== L.memoId || !editor.contains(L.line)) return;
+    if (!L.img || !L.line.contains(L.img)) {
+      L.img = Object.assign(document.createElement("img"), { alt: "손글씨" });
+      L.img.dataset.ink = "1";
+      L.line.prepend(L.img);
+    }
+    L.img.dataset.img = pic.id;
+    L.img.src = pic.url;
+    L.img.classList.remove("missing", "loading");
+    if (!L.img.classList.length) L.img.removeAttribute("class");
+    try { await L.img.decode(); } catch (e) {}
+    // The memo is saved with the new picture now; its step in the history comes when the page is closed.
+    updateEmpty();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flush, 400);
+  }
+  function inkClosed(L, why, info, saved) {
+    if (inkLive === L) inkLive = null;
+    inkDock.hidden = true;
+    const here = () => currentId === L.memoId && editor.contains(L.line);
+    const fin = saved.then(async () => {
+      L.line.classList.remove("ink-on");
+      if (!L.line.classList.length) L.line.removeAttribute("class");
+      if (!here()) return;
+      if (L.gone && L.img) { L.img.remove(); L.img = null; }
+      if (!L.line.firstChild) {
+        // Nothing was written: a line made for the page goes again, an empty line stays an empty line.
+        if (L.madeLine && why !== "big" && why !== "tap" && editor.children.length > 1) L.line.remove();
+        else L.line.appendChild(document.createElement("br"));
+      }
+      if (L.made.length || L.gone) { afterEdit(); await flush(); } else updateEmpty();
+      const keep = L.img ? L.img.dataset.img : "";
+      await dropUnused(L.made.filter((id) => id !== keep));
+    }).catch(() => {});
+    inkBusy = Promise.all([inkBusy, fin]).then(() => {});
+    if (why === "unreadable") askAlert("이 손글씨는 여기서 고칠 수 없어", "선 정보를 읽지 못했어. 다른 기기에서 넣은 거라면 동기화가 끝난 뒤에 다시 해 줘.");
+    else if (why === "big") fin.then(() => { if (!here()) return; if (L.img && editor.contains(L.img)) editInk(L.img); else inkFull(L.line); });
+    else if (why === "tap") fin.then(() => { if (here()) { editor.focus({ preventScroll: true }); caretAt(L.line, 0); } }); // the pencil only tapped the line: type there
+    else if (why === "outside" && info) {
+      // A pencil that went on to write somewhere else starts there; a tap on the text puts the caret there.
+      const el = document.elementFromPoint(info.x, info.y);
+      const spot = info.event ? inkSpot(el, info.y) : null;
+      if (spot) startInk(spot, info.event);
+      else if (el && editor.contains(el) && el.nodeName !== "IMG") caretAtPoint(info.x, info.y);
+    }
+  }
+  function caretAtPoint(x, y) {
+    let r = null;
+    if (document.caretRangeFromPoint) r = document.caretRangeFromPoint(x, y);
+    else if (document.caretPositionFromPoint) {
+      const p = document.caretPositionFromPoint(x, y);
+      if (p) { r = document.createRange(); r.setStart(p.offsetNode, p.offset); r.collapse(true); }
+    }
+    if (!r || !editor.contains(r.startContainer)) return;
+    editor.focus({ preventScroll: true });
+    sel().removeAllRanges(); sel().addRange(r);
+  }
+  // The 손글씨 button: a page on the caret's line (below it, if the line isn't empty). Again: done.
+  function insertInk() {
+    if (inkLive) { inkLive.s.end("done"); return; }
     const why = photoBlocked();
     if (why) { askAlert("손글씨를 넣을 수 없어", why); return; }
+    if (!editor.firstElementChild) editor.innerHTML = "<div><br></div>";
+    fixLines();
+    const r = inEditor() ? sel().getRangeAt(0) : lastRange;
+    const cur = (r && editor.contains(r.startContainer) && lineOf(r.startContainer)) || editor.lastElementChild;
+    startInk(inkBlank(cur) ? { line: cur } : { after: cur });
+  }
+  // A new page written full screen, put on `line` (below it, if it isn't empty).
+  async function inkFull(line) {
     const memoId = currentId, lock = photoNeedsLock(memos.find((x) => x.id === currentId));
-    focusEditor(); ensureLines(); fixLines();
-    const at = inEditor() && sel().rangeCount ? sel().getRangeAt(0).cloneRange() : null;
     const blob = await window.KeepsakeInk.open({ confirm: inkConfirm });
     if (!blob || currentId !== memoId) return;
     let pic;
     try { pic = await storePic(blob, lock); } catch (e) { askAlert("손글씨를 넣지 못했어", String((e && e.message) || e)); return; }
     if (currentId !== memoId) return;
-    focusEditor();
-    if (at && editor.contains(at.startContainer)) { sel().removeAllRanges(); sel().addRange(at); }
     const img = Object.assign(document.createElement("img"), { alt: "손글씨", src: pic.url });
     img.dataset.img = pic.id;
     img.dataset.ink = "1";
-    const line = placePic(img, inEditor() ? lineOf(sel().anchorNode) : editor.lastElementChild);
-    caretBelow(line);
+    placePic(img, editor.contains(line) ? line : editor.lastElementChild);
     afterEdit();
     flashMeta("손글씨를 넣었어");
   }
+  // A page that is already in the memo, opened full screen.
   async function editInk(img) {
     const why = photoBlocked();
     if (why) { askAlert("손글씨를 고칠 수 없어", why); return; }
+    await inkSettle();
+    if (!editor.contains(img)) return;
     const memoId = currentId, lock = photoNeedsLock(memos.find((x) => x.id === currentId));
     let raw = await Promise.resolve(api.getImage(img.dataset.img)).catch(() => null);
     if (raw && (await isLockedBlob(raw))) raw = await unsealPhoto(raw);
@@ -3500,6 +3647,19 @@
     afterEdit();
     flashMeta("손글씨를 고쳤어");
   }
+  // An Apple Pencil writes where it lands (see inkSpot); Safari is kept from scrolling the memo or
+  // starting Scribble with that touch. A finger or a mouse keeps its usual meaning there.
+  editor.addEventListener("touchstart", (e) => {
+    if (inkLive || !e.cancelable) return;
+    for (const t of e.changedTouches) if (t.touchType === "stylus" && inkSpot(t.target, t.clientY)) { e.preventDefault(); return; }
+  }, { passive: false });
+  editor.addEventListener("pointerdown", (e) => {
+    if (e.pointerType !== "pen" || inkLive || e.button > 0) return;
+    const spot = inkSpot(e.target, e.clientY);
+    if (!spot) return;
+    e.preventDefault();
+    startInk(spot, e);
+  });
 
   // Puts an inline element at the caret (replacing a selection) and the caret right after it.
   // Done on the DOM: insertHTML would wrap the following text in a span with fixed colors.
@@ -3803,6 +3963,7 @@
     flashHint(`글자 크기 ${Math.round(pres.scale * 100)}%`);
   }
   function startPresent() {
+    if (inkLive) inkLive.s.end("done");
     if (!currentId) return;
     const pages = buildPages();
     if (!pages.length) { flashMeta("발표할 내용이 없어"); return; }
@@ -4093,7 +4254,7 @@
     if (currentId && !cur) {
       currentId = null; setContent("");
       if (narrow()) showList();
-    } else if (!composing && cur && cur.body !== shownBody && serialize() === savedBody && bodyOf(cur) != null) {
+    } else if (!composing && !inkLive && cur && cur.body !== shownBody && serialize() === savedBody && bodyOf(cur) != null) {
       // Changed by sync and no pending local edits: show the new text.
       const pos = document.activeElement === editor ? caretPos() : null;
       setContent(bodyOf(cur), cur.body);
@@ -4134,6 +4295,7 @@
   }
 
   async function leaveCurrent() {
+    await inkSettle(); // an open handwriting page is saved into the memo first
     await flush();
     const m = memos.find((x) => x.id === currentId);
     if (m && bodyOf(m) != null && !plain(textOf(m)).trim()) {
@@ -4401,7 +4563,11 @@
     const nextLine = () => { let n = line && line.nextElementSibling; while (n && n.classList.contains("folded")) n = n.nextElementSibling; return n; };
     const items = [];
     const ink = img.dataset.ink === "1";
-    if (ink) items.push({ label: "손글씨 고치기", onPick: () => editInk(img) }, "-");
+    if (ink) {
+      const own = inkLineOf(img);
+      if (own) items.push({ label: "여기서 이어 쓰기", onPick: () => startInk({ line: own, img }) });
+      items.push({ label: "크게 열어서 고치기", onPick: () => editInk(img) }, "-");
+    }
     if (m && isDiary(m) && !ink) {
       const rep = img.dataset.rep === "1" || (!editor.querySelector("img[data-rep]") && editor.querySelector("img[data-img]:not([data-ink])") === img);
       items.push({ label: "이 날의 대표 사진", checked: rep, onPick: () => {
@@ -5183,15 +5349,56 @@
   };
   let busy = false;
 
+  // Full screen: resolves with the page as a PNG, or with null when it is closed without changes.
   function open(o = {}) {
     if (busy) return Promise.resolve(null);
     busy = true;
-    return new Promise((resolve) => {
-      const prefs = loadPrefs();
-      const fresh = !o.data;
-      let st = o.data ? { h: o.data.h, paper: o.data.paper, s: o.data.s } : { h: PAGE_H, paper: prefs.paper, s: [] };
-      let hist = [st], at = 0;
-      const root = document.createElement("div");
+    return new Promise((resolve) => { session(o, resolve); });
+  }
+  // In the memo itself: the page is written on the line where it sits. o:
+  //   line     the memo line that holds the page (the page is put inside it)
+  //   dock     where the tools go
+  //   surface  the memo: while the page is open its touches belong to the page, so a resting hand
+  //            does nothing there either
+  //   scroller what fingers move
+  //   data     for a page that is already there: a promise of its strokes (it may be written on
+  //            before they arrive; its picture shows underneath until then)
+  //   height   how tall that picture is now (px)
+  //   start    the pointerdown that began it (the line is drawn from there)
+  //   tap      true: a mere tap with that pointer closes the page again
+  //   save(png or null) → promise   the page as it is now (null: nothing on it)
+  //   closed(why, info, saved)      it was closed; `saved` resolves once the last save is done
+  //   say(text)
+  // Returns { end(why) → promise }.
+  function inline(o) { return session(Object.assign({}, o, { inline: true }), () => {}); }
+
+  function session(o, resolve) {
+    const inl = !!o.inline;
+    const prefs = loadPrefs();
+    const fresh = !o.data;
+    let pending = inl && !!o.data; // in the memo, the strokes of an existing page arrive a moment later
+    let st = o.data && !pending ? { h: o.data.h, paper: o.data.paper, s: o.data.s } : { h: PAGE_H, paper: prefs.paper, s: [] };
+    let hist = [st], at = 0;
+    const undoRedo = `<span class="ink-grp"><button type="button" class="ink-b" data-a="undo" title="되돌리기 (Ctrl+Z)" aria-label="되돌리기">${ICON.undo}</button><button type="button" class="ink-b" data-a="redo" title="다시 하기 (Ctrl+Y)" aria-label="다시 하기">${ICON.redo}</button></span>`;
+    const tools = `<span class="ink-grp" role="radiogroup" aria-label="도구"><button type="button" class="ink-b" data-tool="pen" role="radio" title="만년필 (누르는 만큼 굵어져)" aria-label="만년필">${ICON.pen}</button><button type="button" class="ink-b" data-tool="ball" role="radio" title="볼펜 (고른 굵기)" aria-label="볼펜">${ICON.ball}</button><button type="button" class="ink-b" data-tool="pencil" role="radio" title="연필 (누르는 만큼 진해져)" aria-label="연필">${ICON.pencil}</button><button type="button" class="ink-b" data-tool="hl" role="radio" title="형광펜" aria-label="형광펜">${ICON.hl}</button><button type="button" class="ink-b" data-tool="eraser" role="radio" title="지우개" aria-label="지우개">${ICON.eraser}</button></span>`;
+    let root, bar, stage;
+    if (inl) {
+      bar = document.createElement("div");
+      bar.className = "ink-bar";
+      bar.setAttribute("role", "toolbar");
+      bar.setAttribute("aria-label", "손글씨 도구");
+      bar.innerHTML = undoRedo + tools + `<span class="ink-grp ink-opts"></span><span class="ink-grp"><button type="button" class="ink-txt" data-a="paper" title="종이 바꾸기"></button><button type="button" class="ink-txt" data-a="big" title="화면 가득 열어서 쓰기 (확대할 수 있어)">크게</button></span><button type="button" class="ink-txt primary" data-a="done" title="손글씨 마치기 (Esc)">완료</button>`;
+      o.dock.replaceChildren(bar);
+      // Not a <div>: the memo keeps only its own kinds of elements, so this one is never saved with it.
+      stage = document.createElement("ink-slot");
+      stage.className = "ink-stage ink-slot";
+      stage.contentEditable = "false";
+      stage.innerHTML = `<canvas class="ink-view"></canvas><canvas class="ink-live"></canvas>`;
+      stage.style.height = Math.max(24, Math.round(o.height || 0)) + "px"; // about its size from the start, so the memo doesn't jump
+      o.line.appendChild(stage);
+      root = stage;
+    } else {
+      root = document.createElement("div");
       root.className = "ink";
       root.setAttribute("role", "dialog");
       root.setAttribute("aria-modal", "true");
@@ -5199,457 +5406,667 @@
       root.innerHTML = `
         <div class="ink-bar">
           <button type="button" class="ink-txt" data-a="cancel">취소</button>
-          <span class="ink-grp"><button type="button" class="ink-b" data-a="undo" title="되돌리기 (Ctrl+Z)" aria-label="되돌리기">${ICON.undo}</button><button type="button" class="ink-b" data-a="redo" title="다시 하기 (Ctrl+Y)" aria-label="다시 하기">${ICON.redo}</button></span>
-          <span class="ink-grp" role="radiogroup" aria-label="도구"><button type="button" class="ink-b" data-tool="pen" role="radio" title="만년필 (누르는 만큼 굵어져)" aria-label="만년필">${ICON.pen}</button><button type="button" class="ink-b" data-tool="ball" role="radio" title="볼펜 (고른 굵기)" aria-label="볼펜">${ICON.ball}</button><button type="button" class="ink-b" data-tool="pencil" role="radio" title="연필 (누르는 만큼 진해져)" aria-label="연필">${ICON.pencil}</button><button type="button" class="ink-b" data-tool="hl" role="radio" title="형광펜" aria-label="형광펜">${ICON.hl}</button><button type="button" class="ink-b" data-tool="eraser" role="radio" title="지우개" aria-label="지우개">${ICON.eraser}</button></span>
+          ${undoRedo}
+          ${tools}
           <span class="ink-grp ink-opts"></span>
           <span class="ink-grp"><button type="button" class="ink-txt" data-a="paper" title="종이 바꾸기"></button><button type="button" class="ink-b" data-a="out" title="작게 보기" aria-label="작게 보기">${ICON.minus}</button><button type="button" class="ink-txt" data-a="fit" title="폭에 맞추기">맞춤</button><button type="button" class="ink-b" data-a="in" title="크게 보기" aria-label="크게 보기">${ICON.plus}</button></span>
           <button type="button" class="ink-txt primary" data-a="done">완료</button>
         </div>
         <div class="ink-stage"><canvas class="ink-view"></canvas><canvas class="ink-live"></canvas><div class="ink-hint" aria-live="polite"></div></div>`;
       document.body.appendChild(root);
-      const q = (s) => root.querySelector(s);
-      const stage = q(".ink-stage"), view = q(".ink-view"), live = q(".ink-live"), hintEl = q(".ink-hint");
-      // iPad: while the memo behind keeps focus, a resting palm counts as a long press on its text,
-      // which brings up the keyboard and the text menu (붙여넣기 · 선택 · 전체 선택 · 포맷) and
-      // cuts the line short. The caller keeps its own copy of the caret.
-      const before = document.activeElement;
-      if (before && before !== document.body && typeof before.blur === "function") before.blur();
-      try { const s = window.getSelection(); if (s) s.removeAllRanges(); } catch (e) {}
-      // Safari's own touch handling (long-press menu, magnifier, Scribble, double-tap zoom) would
-      // also take over the pencil or a palm; drawing and moving use pointer events only.
-      const noTouch = (e) => { if (e.cancelable) e.preventDefault(); };
-      for (const t of ["touchstart", "touchmove", "touchend"]) stage.addEventListener(t, noTouch, { passive: false });
-      // Nothing is touching the glass any more: forget every touch, in case the end of one was
-      // missed (a touch left behind would count as a finger that never moves, and spoil the next pinch).
-      const allUp = (e) => {
-        if (!e.touches || e.touches.length) return;
-        palms.clear();
-        if (fingers.size && !(drawing && drawing.finger)) { fingers.clear(); gesture = null; render(true); }
-      };
-      for (const t of ["touchend", "touchcancel"]) stage.addEventListener(t, allUp);
-      root.addEventListener("selectstart", (e) => e.preventDefault());
-      const vg = view.getContext("2d"), lg = live.getContext("2d", { desynchronized: true }) || live.getContext("2d");
+      bar = root.querySelector(".ink-bar");
+      stage = root.querySelector(".ink-stage");
+    }
+    const q = (s) => bar.querySelector(s);
+    const view = stage.querySelector(".ink-view"), live = stage.querySelector(".ink-live"), hintEl = stage.querySelector(".ink-hint");
+    const surface = inl ? o.surface : stage; // whose touches are the page's
+    const pad = inl ? o.surface : live;      // where the pointer is heard
+    const inStage = (e) => !inl || stage.contains(e.target);
+    // Everything listened to outside the page's own elements is taken off again when it closes.
+    const offs = [];
+    const on = (el, type, fn, opt) => { el.addEventListener(type, fn, opt); offs.push(() => el.removeEventListener(type, fn, opt)); };
+    // iPad: while the memo behind keeps focus, a resting palm counts as a long press on its text,
+    // which brings up the keyboard and the text menu (붙여넣기 · 선택 · 전체 선택 · 포맷) and
+    // cuts the line short. The caller keeps its own copy of the caret.
+    const before = document.activeElement;
+    if (before && before !== document.body && typeof before.blur === "function") before.blur();
+    try { const s = window.getSelection(); if (s) s.removeAllRanges(); } catch (e) {}
+    // Safari's own touch handling (long-press menu, magnifier, Scribble, double-tap zoom, scrolling)
+    // would also take over the pencil or a palm; drawing and moving use pointer events only. In the
+    // memo that goes for the whole memo once a pencil is in use (the hand rests beside the page as
+    // often as on it); without a pencil only for the page, and the rest of the memo is touched as usual.
+    const noTouch = (e) => { if (e.cancelable && (!inl || prefs.pen || stage.contains(e.target))) e.preventDefault(); };
+    for (const t of ["touchstart", "touchmove", "touchend"]) on(surface, t, noTouch, { passive: false });
+    // Nothing is touching the glass any more: forget every touch, in case the end of one was
+    // missed (a touch left behind would count as a finger that never moves, and spoil the next pinch).
+    const allUp = (e) => {
+      if (!e.touches || e.touches.length) return;
+      palms.clear();
+      if (fingers.size && !(drawing && drawing.finger)) { fingers.clear(); gesture = null; render(true); }
+    };
+    for (const t of ["touchend", "touchcancel"]) on(surface, t, allUp);
+    on(root, "selectstart", (e) => e.preventDefault());
+    const vg = view.getContext("2d"), lg = live.getContext("2d", { desynchronized: true }) || live.getContext("2d");
 
-      // ---- camera: z = screen px per page unit, (ox, oy) = page point at the top-left corner ----
-      const M = 16;
-      let z = 1, ox = 0, oy = 0, vw = 0, vh = 0, dpr = 1, fitted = false;
-      const zFit = () => Math.max(0.1, (vw - 2 * M) / W);
-      function clampCam() {
-        const pw = W * z, ph = st.h * z;
-        ox = pw + 2 * M <= vw ? -((vw - pw) / 2) / z : Math.min(Math.max(ox, -M / z), W - (vw - M) / z);
-        oy = ph + 2 * M <= vh ? -M / z : Math.min(Math.max(oy, -M / z), st.h - (vh - M) / z);
-      }
-      function fit() { z = Math.min(2.4, zFit()); ox = 0; oy = -M / z; clampCam(); }
-      function zoomAt(nz, cx, cy) {
-        const px = ox + cx / z, py = oy + cy / z;
-        z = Math.min(6, Math.max(zFit() * 0.5, nz));
-        ox = px - cx / z; oy = py - cy / z;
-        clampCam();
-      }
+    // ---- camera: z = screen px per page unit, (ox, oy) = page point at the top-left corner ----
+    // In the memo the page isn't moved or zoomed: it is as wide as its place, from its top down.
+    const M = inl ? 0 : 16;
+    let z = 1, ox = 0, oy = 0, vw = 0, vh = 0, dpr = 1, fitted = false, rect = stage.getBoundingClientRect();
+    const zFit = () => Math.max(0.1, (vw - 2 * M) / W);
+    function clampCam() {
+      if (inl) { z = zFit(); ox = 0; oy = 0; return; }
+      const pw = W * z, ph = st.h * z;
+      ox = pw + 2 * M <= vw ? -((vw - pw) / 2) / z : Math.min(Math.max(ox, -M / z), W - (vw - M) / z);
+      oy = ph + 2 * M <= vh ? -M / z : Math.min(Math.max(oy, -M / z), st.h - (vh - M) / z);
+    }
+    function fit() { z = Math.min(2.4, zFit()); ox = 0; oy = -M / z; clampCam(); }
+    function zoomAt(nz, cx, cy) {
+      if (inl) return;
+      const px = ox + cx / z, py = oy + cy / z;
+      z = Math.min(6, Math.max(zFit() * 0.5, nz));
+      ox = px - cx / z; oy = py - cy / z;
+      clampCam();
+    }
+    // In the memo, the page shows down to a little below the writing (ROOM: empty paper to go on
+    // writing on), and gets longer as it fills up. It doesn't get shorter again while it is open.
+    const ROOM = 320;
+    let visH = 360;
+    const inkBottom = () => { let b = 0; for (const s of st.s) b = Math.max(b, box(s)[3]); return b; };
+    const grow = () => { visH = Math.min(st.h, Math.max(visH, Math.ceil(inkBottom() + ROOM))); };
+    // Writing near the end: the page itself grows.
+    const lengthFor = (h, bottom) => { while (bottom > h - (inl ? ROOM + 40 : 160) && h < MAX_H) h = Math.min(MAX_H, h + GROW); return h; };
 
-      // ---- the whole page drawn once into a picture, so moving around is fast ----
-      let pageCv = null, B = 1, needPage = true;
-      function rebuildPage() {
-        B = Math.min(2, Math.sqrt(9e6 / (W * st.h)));
-        if (!pageCv) pageCv = document.createElement("canvas");
-        pageCv.width = Math.round(W * B); pageCv.height = Math.round(st.h * B);
-        const g = pageCv.getContext("2d");
-        g.setTransform(B, 0, 0, B, 0, 0);
-        drawPaper(g, st.h, st.paper);
-        drawAll(g, st.s);
-        needPage = false;
-      }
-      let crispTimer = 0;
-      function render(crisp) {
-        if (needPage) rebuildPage();
-        clearTimeout(crispTimer);
-        vg.setTransform(1, 0, 0, 1, 0, 0);
-        vg.clearRect(0, 0, view.width, view.height);
-        const k = z * dpr;
-        vg.setTransform(k, 0, 0, k, -ox * k, -oy * k);
+    // ---- the whole page drawn once into a picture, so moving around is fast ----
+    let pageCv = null, B = 1, needPage = true;
+    function rebuildPage() {
+      B = Math.min(2, Math.sqrt(9e6 / (W * st.h)));
+      if (!pageCv) pageCv = document.createElement("canvas");
+      pageCv.width = Math.round(W * B); pageCv.height = Math.round(st.h * B);
+      const g = pageCv.getContext("2d");
+      g.setTransform(B, 0, 0, B, 0, 0);
+      drawPaper(g, st.h, st.paper);
+      drawAll(g, st.s);
+      needPage = false;
+    }
+    let crispTimer = 0;
+    function render(crisp) {
+      if (needPage && !pending) rebuildPage();
+      clearTimeout(crispTimer);
+      vg.setTransform(1, 0, 0, 1, 0, 0);
+      vg.clearRect(0, 0, view.width, view.height);
+      const k = z * dpr;
+      vg.setTransform(k, 0, 0, k, -ox * k, -oy * k);
+      if (pending) { drawAll(vg, st.s); return; } // only what was just written: the page's picture shows underneath
+      vg.save();
+      if (!inl) { vg.shadowColor = "rgba(20, 30, 60, .22)"; vg.shadowBlur = 14 * dpr; vg.shadowOffsetY = 2 * dpr; }
+      vg.fillStyle = "#fff"; vg.fillRect(0, 0, W, st.h);
+      vg.restore();
+      const sharpEnough = k <= B * 1.1;
+      if (sharpEnough || !crisp) {
+        vg.imageSmoothingEnabled = true; vg.imageSmoothingQuality = "high";
+        vg.drawImage(pageCv, 0, 0, W, st.h);
+        if (!sharpEnough) crispTimer = setTimeout(() => render(true), 140);
+      } else { // zoomed in past the picture's detail: draw the visible part from the lines themselves
+        const v = [ox, oy, ox + vw / z, oy + vh / z];
         vg.save();
-        vg.shadowColor = "rgba(20, 30, 60, .22)"; vg.shadowBlur = 14 * dpr; vg.shadowOffsetY = 2 * dpr;
-        vg.fillStyle = "#fff"; vg.fillRect(0, 0, W, st.h);
+        vg.beginPath(); vg.rect(Math.max(0, v[0]), Math.max(0, v[1]), Math.min(W, v[2]) - Math.max(0, v[0]), Math.min(st.h, v[3]) - Math.max(0, v[1])); vg.clip();
+        drawPaper(vg, st.h, st.paper);
+        drawAll(vg, st.s, v);
         vg.restore();
-        const sharpEnough = k <= B * 1.1;
-        if (sharpEnough || !crisp) {
-          vg.imageSmoothingEnabled = true; vg.imageSmoothingQuality = "high";
-          vg.drawImage(pageCv, 0, 0, W, st.h);
-          if (!sharpEnough) crispTimer = setTimeout(() => render(true), 140);
-        } else { // zoomed in past the picture's detail: draw the visible part from the lines themselves
-          const v = [ox, oy, ox + vw / z, oy + vh / z];
-          vg.save();
-          vg.beginPath(); vg.rect(Math.max(0, v[0]), Math.max(0, v[1]), Math.min(W, v[2]) - Math.max(0, v[0]), Math.min(st.h, v[3]) - Math.max(0, v[1])); vg.clip();
-          drawPaper(vg, st.h, st.paper);
-          drawAll(vg, st.s, v);
-          vg.restore();
-        }
       }
-      function resize() {
-        const r = rect = stage.getBoundingClientRect();
+    }
+    let sizedW = 0, sizedH = 0;
+    function resize() {
+      if (inl) {
+        // As wide as its place in the memo, as tall as the part of the page that shows.
+        if (drawing) return; // not under a line that is being written (it is done when the line ends)
+        let w = stage.clientWidth;
+        if (!w) return; // the memo isn't on screen
+        let h = Math.round(visH * w / W);
+        stage.style.height = h + "px";
+        const w2 = stage.clientWidth; // the new height may bring or take away the memo's scrollbar, and with it some width
+        if (w2 && w2 !== w) { w = w2; h = Math.round(visH * w / W); stage.style.height = h + "px"; }
+        if (w === sizedW && h === sizedH) return;
+        sizedW = w; sizedH = h;
+        vw = w; vh = h;
+        dpr = Math.min(3, window.devicePixelRatio || 1, Math.sqrt(8e6 / (vw * vh))); // a long page: coarser, not bigger
+      } else {
+        const r = stage.getBoundingClientRect();
         dpr = Math.min(3, window.devicePixelRatio || 1);
         vw = Math.max(1, r.width); vh = Math.max(1, r.height);
-        for (const c of [view, live]) { c.width = Math.round(vw * dpr); c.height = Math.round(vh * dpr); c.style.width = vw + "px"; c.style.height = vh + "px"; }
-        if (!fitted) { fit(); fitted = true; } else clampCam();
-        render(true);
-        drawLive();
       }
-      const ro = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null;
-      if (ro) ro.observe(stage); else window.addEventListener("resize", resize);
+      rect = stage.getBoundingClientRect();
+      for (const c of [view, live]) { c.width = Math.round(vw * dpr); c.height = Math.round(vh * dpr); c.style.width = vw + "px"; c.style.height = vh + "px"; }
+      if (!fitted) { fit(); fitted = true; } else clampCam();
+      render(true);
+      drawLive();
+    }
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null;
+    if (ro) ro.observe(stage); else on(window, "resize", resize);
 
-      // ---- toolbar ----
-      const sizeIdx = () => prefs.sz[prefs.tool];
-      const curSize = () => SIZES[prefs.tool][sizeIdx()];
-      const curColor = () => COLORS[prefs.tool][prefs.col[prefs.tool]][0];
-      function renderBar() {
-        for (const b of root.querySelectorAll("[data-tool]")) {
-          const on = b.dataset.tool === prefs.tool;
-          b.classList.toggle("on", on); b.setAttribute("aria-checked", on ? "true" : "false");
-        }
-        const opts = q(".ink-opts");
-        let h = "";
-        if (prefs.tool === "eraser") {
-          h += `<button type="button" class="ink-txt${prefs.em === "part" ? " on" : ""}" data-em="part" title="지나간 부분만 지워">부분</button>`;
-          h += `<button type="button" class="ink-txt${prefs.em === "stroke" ? " on" : ""}" data-em="stroke" title="닿은 획을 통째로 지워">획 전체</button>`;
-        } else {
-          const cs = COLORS[prefs.tool], ci = prefs.col[prefs.tool];
-          h += cs.map(([c, n], i) => `<button type="button" class="ink-sw${i === ci ? " on" : ""}" data-c="${i}" style="--c:${c}" title="${n}" aria-label="${n}"></button>`).join("");
-        }
-        h += `<span class="ink-gap"></span>` + [0, 1, 2].map((i) => `<button type="button" class="ink-sz${i === sizeIdx() ? " on" : ""}" data-s="${i}" title="${["가늘게", "보통", "굵게"][i]}" aria-label="${["가늘게", "보통", "굵게"][i]}"><i style="--d:${[5, 9, 14][i]}px"></i></button>`).join("");
-        opts.innerHTML = h;
-        q('[data-a="paper"]').textContent = "종이: " + PAPERS.find((p) => p[0] === st.paper)[1];
-        q('[data-a="undo"]').disabled = at <= 0;
-        q('[data-a="redo"]').disabled = at >= hist.length - 1;
+    // ---- toolbar ----
+    const sizeIdx = () => prefs.sz[prefs.tool];
+    const curSize = () => SIZES[prefs.tool][sizeIdx()];
+    const curColor = () => COLORS[prefs.tool][prefs.col[prefs.tool]][0];
+    function renderBar() {
+      for (const b of bar.querySelectorAll("[data-tool]")) {
+        const on = b.dataset.tool === prefs.tool;
+        b.classList.toggle("on", on); b.setAttribute("aria-checked", on ? "true" : "false");
       }
-      function hint() {
-        hintEl.textContent = prefs.pen ? "펜으로 쓰고, 손가락으로 옮기거나 두 손가락으로 확대해" : "두 손가락으로 옮기거나 확대해";
+      const opts = q(".ink-opts");
+      let h = "";
+      if (prefs.tool === "eraser") {
+        h += `<button type="button" class="ink-txt${prefs.em === "part" ? " on" : ""}" data-em="part" title="지나간 부분만 지워">부분</button>`;
+        h += `<button type="button" class="ink-txt${prefs.em === "stroke" ? " on" : ""}" data-em="stroke" title="닿은 획을 통째로 지워">획 전체</button>`;
+      } else {
+        const cs = COLORS[prefs.tool], ci = prefs.col[prefs.tool];
+        h += cs.map(([c, n], i) => `<button type="button" class="ink-sw${i === ci ? " on" : ""}" data-c="${i}" style="--c:${c}" title="${n}" aria-label="${n}"></button>`).join("");
       }
+      h += `<span class="ink-gap"></span>` + [0, 1, 2].map((i) => `<button type="button" class="ink-sz${i === sizeIdx() ? " on" : ""}" data-s="${i}" title="${["가늘게", "보통", "굵게"][i]}" aria-label="${["가늘게", "보통", "굵게"][i]}"><i style="--d:${[5, 9, 14][i]}px"></i></button>`).join("");
+      opts.innerHTML = h;
+      q('[data-a="paper"]').textContent = "종이: " + PAPERS.find((p) => p[0] === st.paper)[1];
+      q('[data-a="undo"]').disabled = at <= 0;
+      q('[data-a="redo"]').disabled = at >= hist.length - 1;
+    }
+    function hint() {
+      if (hintEl) hintEl.textContent = prefs.pen ? "펜으로 쓰고, 손가락으로 옮기거나 두 손가락으로 확대해" : "두 손가락으로 옮기거나 확대해";
+    }
 
-      // ---- history ----
-      function pushState(next) {
-        hist = hist.slice(0, at + 1);
-        hist.push(next);
-        if (hist.length > 200) hist.shift();
-        at = hist.length - 1;
-        st = next;
-        renderBar();
-      }
-      function goTo(i) {
-        if (i < 0 || i >= hist.length || drawing) return;
-        at = i; st = hist[at];
-        needPage = true; clampCam(); render(true); renderBar();
-      }
-      const dirty = () => st !== hist[0];
+    // ---- history ----
+    function pushState(next) {
+      hist = hist.slice(0, at + 1);
+      hist.push(next);
+      if (hist.length > 200) hist.shift();
+      at = hist.length - 1;
+      st = next;
+      renderBar();
+      saveSoon();
+    }
+    function goTo(i) {
+      if (i < 0 || i >= hist.length || drawing) return;
+      at = i; st = hist[at];
+      needPage = true; clampCam(); render(true); renderBar();
+      saveSoon();
+    }
+    const dirty = () => st !== hist[0];
 
-      // ---- drawing ----
-      const fingers = new Map(); // pointerId → { id, x, y, sx, sy, t } (now, and where / when it began) for moving / zooming with fingers
-      const palms = new Set();   // touches taken for a resting hand while writing with the pen: ignored
-      let drawing = null, gesture = null, frameReq = 0, penUpAt = 0, rect = stage.getBoundingClientRect();
-      const local = (e) => ({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-      const toPage = (e) => { const l = local(e); return { x: ox + l.x / z, y: oy + l.y / z }; };
-      function drawLive() {
-        frameReq = 0;
-        lg.setTransform(1, 0, 0, 1, 0, 0);
-        lg.clearRect(0, 0, live.width, live.height);
-        if (needPage && !drawing) render(true);
-        if (!drawing) return;
-        const k = z * dpr;
-        lg.setTransform(k, 0, 0, k, -ox * k, -oy * k);
-        if (drawing.erase) {
-          if (drawing.last) {
-            lg.beginPath(); lg.arc(drawing.last.x, drawing.last.y, curSize(), 0, Math.PI * 2);
-            lg.lineWidth = 1.5 / z; lg.strokeStyle = "rgba(60, 70, 90, .7)"; lg.fillStyle = "rgba(255, 255, 255, .35)";
-            lg.fill(); lg.stroke();
-          }
-          return;
+    // ---- drawing ----
+    const fingers = new Map(); // pointerId → { id, x, y, sx, sy, t } (now, and where / when it began) for moving / zooming with fingers
+    const palms = new Set();   // touches taken for a resting hand while writing with the pen: ignored
+    let drawing = null, gesture = null, frameReq = 0, penUpAt = 0;
+    const local = (e) => ({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+    const toPage = (e) => { const l = local(e); return { x: ox + l.x / z, y: oy + l.y / z }; };
+    function drawLive() {
+      frameReq = 0;
+      lg.setTransform(1, 0, 0, 1, 0, 0);
+      lg.clearRect(0, 0, live.width, live.height);
+      if (needPage && !drawing) render(true);
+      if (!drawing) return;
+      const k = z * dpr;
+      lg.setTransform(k, 0, 0, k, -ox * k, -oy * k);
+      if (drawing.erase) {
+        if (drawing.last) {
+          lg.beginPath(); lg.arc(drawing.last.x, drawing.last.y, curSize(), 0, Math.PI * 2);
+          lg.lineWidth = 1.5 / z; lg.strokeStyle = "rgba(60, 70, 90, .7)"; lg.fillStyle = "rgba(255, 255, 255, .35)";
+          lg.fill(); lg.stroke();
         }
-        drawStroke(lg, drawing.s, drawing.pred);
+        return;
       }
-      const frame = () => { if (!frameReq) frameReq = requestAnimationFrame(drawLive); };
-      // While writing, the line is drawn the moment the pen moves instead of on the next screen
-      // refresh (unless it was drawn a moment ago: then the refresh will do).
-      let drawnAt = 0, predTimer = 0;
-      function drawNow() {
-        const now = performance.now();
-        if (now - drawnAt < 5) { frame(); return; }
-        drawnAt = now;
-        if (frameReq) { cancelAnimationFrame(frameReq); frameReq = 0; }
-        drawLive();
+      drawStroke(lg, drawing.s, drawing.pred);
+    }
+    const frame = () => { if (!frameReq) frameReq = requestAnimationFrame(drawLive); };
+    // While writing, the line is drawn the moment the pen moves instead of on the next screen
+    // refresh (unless it was drawn a moment ago: then the refresh will do).
+    let drawnAt = 0, predTimer = 0;
+    function drawNow() {
+      const now = performance.now();
+      if (now - drawnAt < 5) { frame(); return; }
+      drawnAt = now;
+      if (frameReq) { cancelAnimationFrame(frameReq); frameReq = 0; }
+      drawLive();
+    }
+    function addPoint(ev) {
+      const p0 = toPage(ev), d = drawing;
+      // How fast the pen is going (page units per millisecond), for guessing where it is by now.
+      const t = ev.timeStamp || 0;
+      if (d.t != null && t > d.t) {
+        const k = 1 / (t - d.t), vx = (p0.x - d.x) * k, vy = (p0.y - d.y) * k;
+        d.vx = d.vx == null ? vx : d.vx * 0.5 + vx * 0.5; d.vy = d.vy == null ? vy : d.vy * 0.5 + vy * 0.5;
       }
-      function addPoint(ev) {
-        const p0 = toPage(ev), d = drawing;
-        // How fast the pen is going (page units per millisecond), for guessing where it is by now.
-        const t = ev.timeStamp || 0;
-        if (d.t != null && t > d.t) {
-          const k = 1 / (t - d.t), vx = (p0.x - d.x) * k, vy = (p0.y - d.y) * k;
-          d.vx = d.vx == null ? vx : d.vx * 0.5 + vx * 0.5; d.vy = d.vy == null ? vy : d.vy * 0.5 + vy * 0.5;
+      if (d.t == null || t > d.t) { d.t = t; d.x = p0.x; d.y = p0.y; }
+      let p = ev.pointerType === "pen" ? ev.pressure : 0.5;
+      if (!(p > 0)) p = d.lastP == null ? 0.5 : d.lastP;
+      if (d.lastP != null) p = d.lastP * 0.35 + p * 0.65; // smooth out jumps in pressure
+      d.lastP = p;
+      const a = d.s.pts, n = a.length;
+      if (n && Math.hypot(a[n - 3] - p0.x, a[n - 2] - p0.y) < 0.35) { a[n - 1] = p; return; }
+      a.push(p0.x, p0.y, p);
+    }
+    function eraseTo(e) {
+      const qp = toPage(e), d = drawing, from = d.last || qp, r = curSize();
+      const dist = Math.hypot(qp.x - from.x, qp.y - from.y), steps = Math.max(1, Math.ceil(dist / (r * 0.5)));
+      let list = st.s, changed = false;
+      for (let k = 1; k <= steps; k++) {
+        const x = from.x + (qp.x - from.x) * k / steps, y = from.y + (qp.y - from.y) * k / steps, out = [];
+        for (const s of list) {
+          if (prefs.em === "stroke") { if (touches(s, x, y, r)) changed = true; else out.push(s); continue; }
+          const c = cut(s, x, y, r);
+          if (c) { changed = true; out.push(...c); } else out.push(s);
         }
-        if (d.t == null || t > d.t) { d.t = t; d.x = p0.x; d.y = p0.y; }
-        let p = ev.pointerType === "pen" ? ev.pressure : 0.5;
-        if (!(p > 0)) p = d.lastP == null ? 0.5 : d.lastP;
-        if (d.lastP != null) p = d.lastP * 0.35 + p * 0.65; // smooth out jumps in pressure
-        d.lastP = p;
-        const a = d.s.pts, n = a.length;
-        if (n && Math.hypot(a[n - 3] - p0.x, a[n - 2] - p0.y) < 0.35) { a[n - 1] = p; return; }
-        a.push(p0.x, p0.y, p);
+        list = out;
       }
-      function eraseTo(e) {
-        const qp = toPage(e), d = drawing, from = d.last || qp, r = curSize();
-        const dist = Math.hypot(qp.x - from.x, qp.y - from.y), steps = Math.max(1, Math.ceil(dist / (r * 0.5)));
-        let list = st.s, changed = false;
-        for (let k = 1; k <= steps; k++) {
-          const x = from.x + (qp.x - from.x) * k / steps, y = from.y + (qp.y - from.y) * k / steps, out = [];
-          for (const s of list) {
-            if (prefs.em === "stroke") { if (touches(s, x, y, r)) changed = true; else out.push(s); continue; }
-            const c = cut(s, x, y, r);
-            if (c) { changed = true; out.push(...c); } else out.push(s);
-          }
-          list = out;
+      d.last = qp;
+      if (changed) { st = { h: st.h, paper: st.paper, s: list }; needPage = true; render(true); }
+      frame();
+    }
+    function begin(e, finger) {
+      if (prefs.tool === "eraser") { drawing = { id: e.pointerId, erase: true, base: st, last: null, finger }; eraseTo(e); return; }
+      drawing = { id: e.pointerId, finger, lastP: null, pred: null, t0: performance.now(), cx: e.clientX, cy: e.clientY, s: { t: prefs.tool, c: curColor(), w: curSize(), pts: [], live: true } };
+      addPoint(e);
+      frame();
+    }
+    function finish() {
+      const d = drawing;
+      drawing = null;
+      if (!d) return;
+      if (d.erase) { if (st !== d.base) { const next = st; st = d.base; pushState(next); } if (inl) resize(); frame(); return; }
+      const s = d.s;
+      s.live = false;
+      // In the memo, a pencil that only tapped an empty line wasn't starting a page.
+      if (d.first && o.tap && !st.s.length && performance.now() - d.t0 < 350) {
+        let far = 0;
+        for (let i = 3; i < s.pts.length; i += 3) far = Math.max(far, Math.hypot(s.pts[i] - s.pts[0], s.pts[i + 1] - s.pts[1]));
+        if (far * z < 4) { frame(); end("tap", { x: d.cx, y: d.cy }); return; }
+      }
+      s.pts = resample(s.pts, 4);
+      const h = lengthFor(st.h, box(s)[3]);
+      pushState({ h, paper: st.paper, s: st.s.concat([s]) });
+      if (!pageCv || needPage || h !== hist[at - 1].h || s.t === "hl") needPage = true;
+      else { const g = pageCv.getContext("2d"); g.setTransform(B, 0, 0, B, 0, 0); drawStroke(g, s); }
+      if (inl) { if (!pending) grow(); resize(); }
+      render(true);
+      frame();
+    }
+    // In the memo: a pencil that lands below the page, where the memo has nothing yet, goes on with
+    // the page, which is made long enough to reach it.
+    function reachTo(e) {
+      if (pending || !o.reach || !o.reach(e)) return false;
+      const r = stage.getBoundingClientRect();
+      if (e.clientY <= r.bottom || e.clientX < r.left || e.clientX > r.right) return false;
+      const y = (e.clientY - r.top) / z;
+      if (y + 40 > MAX_H) return false;
+      const h = lengthFor(st.h, y);
+      if (h !== st.h) { // (the page as it is, only longer: not a step of its own)
+        const same = handed === st;
+        st = hist[at] = { h, paper: st.paper, s: st.s };
+        if (same) handed = st;
+        needPage = true;
+      }
+      visH = Math.min(st.h, Math.max(visH, Math.ceil(y + ROOM)));
+      resize();
+      return true;
+    }
+    function cancelStroke() { drawing = null; if (inl) resize(); frame(); }
+    // Remembers where a touch is, and where and when it began. (In the memo: where on the screen,
+    // since the page moves with the memo under the fingers.)
+    function track(e) {
+      const l = inl ? { x: e.clientX, y: e.clientY } : local(e), f = fingers.get(e.pointerId);
+      if (f) { f.x = l.x; f.y = l.y; }
+      else fingers.set(e.pointerId, { id: e.pointerId, x: l.x, y: l.y, sx: l.x, sy: l.y, x0: l.x, y0: l.y, t: Date.now(), t0: Date.now(), out: !inStage(e) });
+    }
+    // The touches that move or zoom the page: two fingers put down together, or else the ones that
+    // are actually moving (the two that travelled furthest). A hand lying still on the glass is
+    // left out, so it can't turn a pinch into a jumble.
+    function pick() {
+      const all = [...fingers.values()].filter((f) => !f.soft);
+      if (all.length < 2) return all;
+      if (all.length === 2 && Math.abs(all[0].t - all[1].t) < 400) return all;
+      const far = (f) => Math.hypot(f.x - f.sx, f.y - f.sy);
+      const moved = all.filter((f) => far(f) > 10).sort((a, b) => far(b) - far(a));
+      return moved.length ? moved.slice(0, 2) : all.slice(0, 1);
+    }
+    // "How far has it moved" counts from the last time a touch came or went, so a hand that crept
+    // along a while ago doesn't pass for a moving finger now.
+    function rebase() { for (const f of fingers.values()) { f.sx = f.x; f.sy = f.y; } }
+    // A touch that might be a palm (soft: it landed right after the pen lifted, or is very wide) is
+    // left out until it proves to be a finger: it and another touch move apart or together, as in
+    // a pinch. The parts of a resting hand keep their distance from each other.
+    function promote() {
+      const all = [...fingers.values()];
+      let any = false;
+      for (const a of all) {
+        if (!a.soft) continue;
+        for (const b of all) {
+          if (b === a) continue;
+          const d0 = Math.hypot(a.sx - b.sx, a.sy - b.sy), d1 = Math.hypot(a.x - b.x, a.y - b.y);
+          if (Math.abs(d1 - d0) > 20 && Math.abs(d1 - d0) > d0 * 0.1) { a.soft = b.soft = false; a.t = b.t = Date.now(); any = true; }
         }
-        d.last = qp;
-        if (changed) { st = { h: st.h, paper: st.paper, s: list }; needPage = true; render(true); }
-        frame();
       }
-      function begin(e, finger) {
-        if (prefs.tool === "eraser") { drawing = { id: e.pointerId, erase: true, base: st, last: null, finger }; eraseTo(e); return; }
-        drawing = { id: e.pointerId, finger, lastP: null, pred: null, s: { t: prefs.tool, c: curColor(), w: curSize(), pts: [], live: true } };
-        addPoint(e);
-        frame();
+      if (any) { rebase(); startGesture(); }
+      return any;
+    }
+    function startGesture() {
+      if (inl) { gesture = null; return; }
+      const ps = pick();
+      if (!ps.length) { gesture = null; return; }
+      const key = ps.map((f) => f.id).sort().join(",");
+      if (ps.length >= 2) {
+        const [a, b] = ps, cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+        gesture = { key, d: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), z, px: ox + cx / z, py: oy + cy / z };
+      } else gesture = { key, d: 0, z, px: ox + ps[0].x / z, py: oy + ps[0].y / z };
+    }
+    function moveGesture() {
+      if (inl) { scrollMove(); return; }
+      const ps = pick();
+      if (!ps.length) return;
+      // Different fingers than a moment ago: start again from here, so the page doesn't jump.
+      if (!gesture || gesture.key !== ps.map((f) => f.id).sort().join(",")) { startGesture(); return; }
+      let cx = ps[0].x, cy = ps[0].y;
+      if (ps.length >= 2 && gesture.d) {
+        const [a, b] = ps;
+        cx = (a.x + b.x) / 2; cy = (a.y + b.y) / 2;
+        z = Math.min(6, Math.max(zFit() * 0.5, gesture.z * Math.hypot(a.x - b.x, a.y - b.y) / gesture.d));
       }
-      function finish() {
-        const d = drawing;
-        drawing = null;
-        if (!d) return;
-        if (d.erase) { if (st !== d.base) { const next = st; st = d.base; pushState(next); } frame(); return; }
-        const s = d.s;
-        s.live = false;
-        s.pts = resample(s.pts, 4);
-        let h = st.h;
-        const bottom = box(s)[3];
-        while (bottom > h - 160 && h < MAX_H) h = Math.min(MAX_H, h + GROW); // writing near the end: the page grows
-        pushState({ h, paper: st.paper, s: st.s.concat([s]) });
-        if (!pageCv || needPage || h !== hist[at - 1].h || s.t === "hl") needPage = true;
-        else { const g = pageCv.getContext("2d"); g.setTransform(B, 0, 0, B, 0, 0); drawStroke(g, s); }
-        render(true);
-        frame();
+      ox = gesture.px - cx / z; oy = gesture.py - cy / z;
+      clampCam();
+      render(false);
+    }
+    // In the memo, fingers move the memo itself: it follows them once they have gone a little way
+    // (a hand that only shifts its weight doesn't), and glides on after a flick.
+    let glide = 0;
+    const stopGlide = () => { if (glide) cancelAnimationFrame(glide); glide = 0; };
+    function scrollMove() {
+      const ps = pick();
+      if (!ps.length) return;
+      const key = ps.map((f) => f.id).sort().join(","), cy = ps.reduce((n, f) => n + f.y, 0) / ps.length, now = performance.now();
+      if (!gesture || gesture.key !== key) { gesture = { key, cy, v: 0, t: now, go: false }; return; }
+      if (!gesture.go) {
+        if (Math.abs(cy - gesture.cy) < 8) return;
+        gesture.go = true; gesture.cy = cy; gesture.t = now;
+        return;
       }
-      function cancelStroke() { drawing = null; frame(); }
-      // Remembers where a touch is, and where and when it began.
-      function track(e) {
-        const l = local(e), f = fingers.get(e.pointerId);
-        if (f) { f.x = l.x; f.y = l.y; } else fingers.set(e.pointerId, { id: e.pointerId, x: l.x, y: l.y, sx: l.x, sy: l.y, t: Date.now() });
-      }
-      // The touches that move or zoom the page: two fingers put down together, or else the ones that
-      // are actually moving (the two that travelled furthest). A hand lying still on the glass is
-      // left out, so it can't turn a pinch into a jumble.
-      function pick() {
-        const all = [...fingers.values()].filter((f) => !f.soft);
-        if (all.length < 2) return all;
-        if (all.length === 2 && Math.abs(all[0].t - all[1].t) < 400) return all;
-        const far = (f) => Math.hypot(f.x - f.sx, f.y - f.sy);
-        const moved = all.filter((f) => far(f) > 10).sort((a, b) => far(b) - far(a));
-        return moved.length ? moved.slice(0, 2) : all.slice(0, 1);
-      }
-      // "How far has it moved" counts from the last time a touch came or went, so a hand that crept
-      // along a while ago doesn't pass for a moving finger now.
-      function rebase() { for (const f of fingers.values()) { f.sx = f.x; f.sy = f.y; } }
-      // A touch that might be a palm (soft: it landed right after the pen lifted, or is very wide) is
-      // left out until it proves to be a finger: it and another touch move apart or together, as in
-      // a pinch. The parts of a resting hand keep their distance from each other.
-      function promote() {
-        const all = [...fingers.values()];
-        let any = false;
-        for (const a of all) {
-          if (!a.soft) continue;
-          for (const b of all) {
-            if (b === a) continue;
-            const d0 = Math.hypot(a.sx - b.sx, a.sy - b.sy), d1 = Math.hypot(a.x - b.x, a.y - b.y);
-            if (Math.abs(d1 - d0) > 20 && Math.abs(d1 - d0) > d0 * 0.1) { a.soft = b.soft = false; a.t = b.t = Date.now(); any = true; }
-          }
-        }
-        if (any) { rebase(); startGesture(); }
-        return any;
-      }
-      function startGesture() {
-        const ps = pick();
-        if (!ps.length) { gesture = null; return; }
-        const key = ps.map((f) => f.id).sort().join(",");
-        if (ps.length >= 2) {
-          const [a, b] = ps, cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
-          gesture = { key, d: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), z, px: ox + cx / z, py: oy + cy / z };
-        } else gesture = { key, d: 0, z, px: ox + ps[0].x / z, py: oy + ps[0].y / z };
-      }
-      function moveGesture() {
-        const ps = pick();
-        if (!ps.length) return;
-        // Different fingers than a moment ago: start again from here, so the page doesn't jump.
-        if (!gesture || gesture.key !== ps.map((f) => f.id).sort().join(",")) { startGesture(); return; }
-        let cx = ps[0].x, cy = ps[0].y;
-        if (ps.length >= 2 && gesture.d) {
-          const [a, b] = ps;
-          cx = (a.x + b.x) / 2; cy = (a.y + b.y) / 2;
-          z = Math.min(6, Math.max(zFit() * 0.5, gesture.z * Math.hypot(a.x - b.x, a.y - b.y) / gesture.d));
-        }
-        ox = gesture.px - cx / z; oy = gesture.py - cy / z;
-        clampCam();
-        render(false);
-      }
-      const capture = (id) => { try { live.setPointerCapture(id); } catch (e) {} };
-      live.addEventListener("pointerdown", (e) => {
-        e.preventDefault();
-        rect = stage.getBoundingClientRect();
-        const finger = e.pointerType === "touch";
-        if (e.pointerType === "pen") {
-          if (!prefs.pen) { prefs.pen = true; savePrefs(prefs); hint(); }
-          // The pen wins over a hand already on the glass: those touches stop moving the page.
-          for (const id of fingers.keys()) palms.add(id);
-          fingers.clear(); gesture = null;
-          // A palm that touched down first (before the pen was ever seen) may have started a line.
-          if (drawing && drawing.finger) { palms.add(drawing.id); if (drawing.erase) finish(); else cancelStroke(); }
-        }
-        // A palm for sure: a touch that lands while the pen is writing. Ignored until it lifts.
-        if (finger && prefs.pen && drawing && !drawing.finger) {
-          palms.add(e.pointerId);
-          return;
-        }
-        if (finger && (prefs.pen || fingers.size || (drawing && drawing.finger))) {
-          // With a pen around, fingers only move the page (a resting palm doesn't draw); a second
-          // finger turns a finger stroke into moving / zooming.
-          if (drawing && drawing.finger) {
-            if (drawing.erase) finish(); else cancelStroke();
-            for (const f of fingers.values()) f.t = Date.now(); // the drawing finger now counts from here
-          }
-          track(e);
-          // Maybe a palm: it lands just after the pen lifts (the hand settling between strokes) or is
-          // very wide. It does nothing unless it turns out to be part of a pinch (see promote()).
-          if (prefs.pen && (Date.now() - penUpAt < 350 || e.width > 120 || e.height > 120)) fingers.get(e.pointerId).soft = true;
-          rebase();
-          capture(e.pointerId);
-          startGesture();
-          return;
-        }
-        if (drawing) return; // one line at a time
-        if (e.pointerType === "mouse" && e.button !== 0) return;
-        capture(e.pointerId);
-        if (finger) track(e);
-        begin(e, finger);
-      });
-      live.addEventListener("pointermove", (e) => {
-        if (palms.has(e.pointerId)) return;
-        if (fingers.has(e.pointerId) && !(drawing && drawing.id === e.pointerId)) {
-          track(e);
-          if (!promote()) moveGesture();
-          return;
-        }
-        if (!drawing || drawing.id !== e.pointerId) return;
-        if (fingers.has(e.pointerId)) track(e);
-        const evs = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
-        if (drawing.erase) { eraseTo(evs.length ? evs[evs.length - 1] : e); return; }
-        for (const c of evs.length ? evs : [e]) addPoint(c);
-        const pr = typeof e.getPredictedEvents === "function" ? e.getPredictedEvents() : [];
-        drawing.pred = null;
-        if (pr.length) { const p = toPage(pr[pr.length - 1]); drawing.pred = [p.x, p.y, drawing.lastP == null ? 0.5 : drawing.lastP]; }
-        else if (e.pointerType === "pen" && drawing.vx != null) {
-          // The screen shows the pen a little late. Where the browser gives no forecast of its own,
-          // the tip is drawn a few milliseconds ahead along the way the pen is going (never far, and
-          // only on screen: the stored line is what was really written).
-          let dx = drawing.vx * 14, dy = drawing.vy * 14;
-          const m = Math.hypot(dx, dy), cap = 16 / z, a = drawing.s.pts, n = a.length;
-          if (n && m > 0.5 / z) {
-            if (m > cap) { dx *= cap / m; dy *= cap / m; }
-            drawing.pred = [a[n - 3] + dx, a[n - 2] + dy, drawing.lastP == null ? 0.5 : drawing.lastP];
-          }
-        }
-        // A guess goes stale when the pen stops: drop it if nothing new comes.
-        clearTimeout(predTimer);
-        if (drawing.pred) predTimer = setTimeout(() => { if (drawing && drawing.pred) { drawing.pred = null; frame(); } }, 60);
-        drawNow();
-      });
-      const up = (e) => {
-        if (palms.delete(e.pointerId)) return;
-        if (e.pointerType === "pen") penUpAt = Date.now();
-        if (drawing && drawing.id === e.pointerId) { fingers.delete(e.pointerId); finish(); return; }
-        if (fingers.delete(e.pointerId)) { rebase(); startGesture(); if (!fingers.size) render(true); }
+      const dy = cy - gesture.cy;
+      o.scroller.scrollTop -= dy;
+      if (now > gesture.t) gesture.v = gesture.v * 0.5 + (dy / (now - gesture.t)) * 0.5;
+      gesture.cy = cy; gesture.t = now;
+    }
+    function startGlide() {
+      const g = gesture;
+      gesture = null;
+      if (!g || !g.go || performance.now() - g.t > 80 || Math.abs(g.v) < 0.25) return;
+      let v = Math.max(-6, Math.min(6, g.v)), last = performance.now();
+      const step = (now) => {
+        const dt = Math.max(0, Math.min(40, now - last)), was = o.scroller.scrollTop;
+        last = now;
+        o.scroller.scrollTop -= v * dt;
+        v *= Math.pow(0.996, dt);
+        glide = Math.abs(v) > 0.03 && (o.scroller.scrollTop !== was || !dt) ? requestAnimationFrame(step) : 0;
       };
-      live.addEventListener("pointerup", up);
-      live.addEventListener("pointercancel", up);
-      live.addEventListener("lostpointercapture", (e) => { if (drawing && drawing.id === e.pointerId) finish(); });
+      glide = requestAnimationFrame(step);
+    }
+    const capture = (id) => { try { live.setPointerCapture(id); } catch (e) {} };
+    on(pad, "pointerdown", (e) => {
+      const finger = e.pointerType === "touch";
+      const inside = inStage(e) || (e.pointerType === "pen" && reachTo(e));
+      if (!inside && !(finger && prefs.pen)) {
+        // In the memo, beside the page. A pencil or a mouse there is done with the page. (A finger,
+        // where fingers draw: the memo is touched as usual, and its tap closes the page below.)
+        if (e.pointerType === "pen") { e.preventDefault(); end("outside", { x: e.clientX, y: e.clientY, event: e }); }
+        else if (e.pointerType === "mouse") end("outside");
+        return;
+      }
+      e.preventDefault();
+      stopGlide();
+      rect = stage.getBoundingClientRect();
+      if (e.pointerType === "pen") {
+        if (!prefs.pen) { prefs.pen = true; savePrefs(prefs); hint(); }
+        // The pen wins over a hand already on the glass: those touches stop moving the page.
+        for (const id of fingers.keys()) palms.add(id);
+        fingers.clear(); gesture = null;
+        // A palm that touched down first (before the pen was ever seen) may have started a line.
+        if (drawing && drawing.finger) { palms.add(drawing.id); if (drawing.erase) finish(); else cancelStroke(); }
+      }
+      // A palm for sure: a touch that lands while the pen is writing. Ignored until it lifts.
+      if (finger && prefs.pen && drawing && !drawing.finger) {
+        palms.add(e.pointerId);
+        return;
+      }
+      if (finger && (prefs.pen || fingers.size || (drawing && drawing.finger))) {
+        // With a pen around, fingers only move the page (a resting palm doesn't draw); a second
+        // finger turns a finger stroke into moving / zooming.
+        if (drawing && drawing.finger) {
+          if (drawing.erase) finish(); else cancelStroke();
+          for (const f of fingers.values()) f.t = Date.now(); // the drawing finger now counts from here
+        }
+        track(e);
+        // Maybe a palm: it lands just after the pen lifts (the hand settling between strokes) or is
+        // very wide. It does nothing unless it turns out to be part of a pinch (see promote()).
+        if (prefs.pen && (Date.now() - penUpAt < 350 || e.width > 120 || e.height > 120)) fingers.get(e.pointerId).soft = true;
+        rebase();
+        capture(e.pointerId);
+        startGesture();
+        return;
+      }
+      if (drawing) return; // one line at a time
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      capture(e.pointerId);
+      if (finger) track(e);
+      begin(e, finger);
+    });
+    on(pad, "pointermove", (e) => {
+      if (palms.has(e.pointerId)) return;
+      if (fingers.has(e.pointerId) && !(drawing && drawing.id === e.pointerId)) {
+        track(e);
+        if (!promote()) moveGesture();
+        return;
+      }
+      if (!drawing || drawing.id !== e.pointerId) return;
+      if (fingers.has(e.pointerId)) track(e);
+      const evs = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
+      if (drawing.erase) { eraseTo(evs.length ? evs[evs.length - 1] : e); return; }
+      for (const c of evs.length ? evs : [e]) addPoint(c);
+      const pr = typeof e.getPredictedEvents === "function" ? e.getPredictedEvents() : [];
+      drawing.pred = null;
+      if (pr.length) { const p = toPage(pr[pr.length - 1]); drawing.pred = [p.x, p.y, drawing.lastP == null ? 0.5 : drawing.lastP]; }
+      else if (e.pointerType === "pen" && drawing.vx != null) {
+        // The screen shows the pen a little late. Where the browser gives no forecast of its own,
+        // the tip is drawn a few milliseconds ahead along the way the pen is going (never far, and
+        // only on screen: the stored line is what was really written).
+        let dx = drawing.vx * 14, dy = drawing.vy * 14;
+        const m = Math.hypot(dx, dy), cap = 16 / z, a = drawing.s.pts, n = a.length;
+        if (n && m > 0.5 / z) {
+          if (m > cap) { dx *= cap / m; dy *= cap / m; }
+          drawing.pred = [a[n - 3] + dx, a[n - 2] + dy, drawing.lastP == null ? 0.5 : drawing.lastP];
+        }
+      }
+      // A guess goes stale when the pen stops: drop it if nothing new comes.
+      clearTimeout(predTimer);
+      if (drawing.pred) predTimer = setTimeout(() => { if (drawing && drawing.pred) { drawing.pred = null; frame(); } }, 60);
+      drawNow();
+    });
+    const up = (e) => {
+      if (palms.delete(e.pointerId)) return;
+      if (e.pointerType === "pen") penUpAt = Date.now();
+      if (drawing && drawing.id === e.pointerId) { fingers.delete(e.pointerId); finish(); return; }
+      const f = fingers.get(e.pointerId);
+      if (!fingers.delete(e.pointerId)) return;
+      rebase();
+      if (inl && !fingers.size) startGlide(); else startGesture();
+      if (!fingers.size) render(true);
+      // In the memo, a finger that taps beside the page is done with the page.
+      if (inl && f.out && !f.soft && !fingers.size && e.type === "pointerup" && Date.now() - f.t0 < 400 && Math.hypot(f.x - f.x0, f.y - f.y0) < 10) end("outside", { x: e.clientX, y: e.clientY });
+    };
+    on(pad, "pointerup", up);
+    on(pad, "pointercancel", up);
+    live.addEventListener("lostpointercapture", (e) => { if (drawing && drawing.id === e.pointerId) finish(); });
+    if (!inl) {
       live.addEventListener("wheel", (e) => {
         e.preventDefault();
         if (e.ctrlKey || e.metaKey) { const l = local(e); zoomAt(z * Math.exp(-e.deltaY * 0.0022), l.x, l.y); }
         else { ox += (e.shiftKey ? e.deltaY : e.deltaX) / z; oy += (e.shiftKey ? 0 : e.deltaY) / z; clampCam(); }
         render(false);
       }, { passive: false });
-      live.addEventListener("contextmenu", (e) => e.preventDefault());
+    }
+    live.addEventListener("contextmenu", (e) => e.preventDefault());
 
-      // ---- buttons ----
-      function setPaper() {
-        const i = PAPERS.findIndex((p) => p[0] === st.paper);
-        const paper = PAPERS[(i + 1) % PAPERS.length][0];
-        prefs.paper = paper; savePrefs(prefs);
-        pushState({ h: st.h, paper, s: st.s });
-        needPage = true; render(true);
+    // ---- buttons ----
+    function setPaper() {
+      if (pending) return;
+      const i = PAPERS.findIndex((p) => p[0] === st.paper);
+      const paper = PAPERS[(i + 1) % PAPERS.length][0];
+      prefs.paper = paper; savePrefs(prefs);
+      pushState({ h: st.h, paper, s: st.s });
+      needPage = true; render(true);
+    }
+    let closed = false, saving = false;
+    function teardown() {
+      for (const off of offs.splice(0)) off();
+      if (ro) ro.disconnect();
+      clearTimeout(saveTimer); clearTimeout(crispTimer); clearTimeout(predTimer);
+      stopGlide();
+    }
+    async function close(result) { // full screen
+      if (closed) return;
+      closed = true;
+      busy = false;
+      teardown();
+      root.remove();
+      resolve(result);
+    }
+    async function cancel() {
+      if (saving) return;
+      if (dirty() && !(await (o.confirm ? o.confirm("저장하지 않고 닫을까?", "방금 쓴 손글씨가 사라져.") : Promise.resolve(window.confirm("저장하지 않고 닫을까?"))))) return;
+      close(null);
+    }
+    async function done() {
+      if (inl) { end("done"); return; }
+      if (saving || drawing) return;
+      if (!dirty() || (fresh && !st.s.length)) { close(null); return; }
+      saving = true;
+      const btn = q('[data-a="done"]');
+      btn.textContent = "저장 중…"; btn.disabled = true;
+      try { close(await toPNG(st)); } catch (e) {
+        saving = false; btn.textContent = "완료"; btn.disabled = false;
+        hintEl.textContent = "저장하지 못했어: " + ((e && e.message) || e);
       }
-      async function close(result) {
-        if (closed) return;
-        closed = true;
-        busy = false;
-        if (ro) ro.disconnect(); else window.removeEventListener("resize", resize);
-        document.removeEventListener("keydown", onKey, true);
-        root.remove();
-        resolve(result);
-      }
-      let closed = false, saving = false;
-      async function cancel() {
-        if (saving) return;
-        if (dirty() && !(await (o.confirm ? o.confirm("저장하지 않고 닫을까?", "방금 쓴 손글씨가 사라져.") : Promise.resolve(window.confirm("저장하지 않고 닫을까?"))))) return;
-        close(null);
-      }
-      async function done() {
-        if (saving || drawing) return;
-        if (!dirty() || (fresh && !st.s.length)) { close(null); return; }
-        saving = true;
-        const btn = q('[data-a="done"]');
-        btn.textContent = "저장 중…"; btn.disabled = true;
-        try { close(await toPNG(st)); } catch (e) {
-          saving = false; btn.textContent = "완료"; btn.disabled = false;
-          hintEl.textContent = "저장하지 못했어: " + ((e && e.message) || e);
-        }
-      }
-      root.addEventListener("click", (e) => {
-        const b = e.target.closest("button");
-        if (!b || b.disabled) return;
-        if (b.dataset.tool) { prefs.tool = b.dataset.tool; savePrefs(prefs); renderBar(); return; }
-        if (b.dataset.c != null) { prefs.col[prefs.tool] = +b.dataset.c; savePrefs(prefs); renderBar(); return; }
-        if (b.dataset.s != null) { prefs.sz[prefs.tool] = +b.dataset.s; savePrefs(prefs); renderBar(); return; }
-        if (b.dataset.em) { prefs.em = b.dataset.em; savePrefs(prefs); renderBar(); return; }
-        const a = b.dataset.a;
-        if (a === "undo") goTo(at - 1);
-        else if (a === "redo") goTo(at + 1);
-        else if (a === "paper") setPaper();
-        else if (a === "fit") { fit(); render(true); }
-        else if (a === "in" || a === "out") { zoomAt(z * (a === "in" ? 1.25 : 0.8), vw / 2, vh / 2); render(true); }
-        else if (a === "cancel") cancel();
-        else if (a === "done") done();
+    }
+    // In the memo there is no "save" to press: the page is handed over as a picture a few seconds
+    // after the last change, when the app is left, and when the page is closed. One at a time, and
+    // only if it changed since the last one.
+    let handed = st, chain = Promise.resolve(), saveTimer = 0, loaded = Promise.resolve(true);
+    function hand() {
+      clearTimeout(saveTimer);
+      if (!inl) return chain;
+      if (drawing) { saveSoon(); return chain; }
+      chain = chain.then(async () => {
+        if (!(await loaded)) return;
+        const snap = st;
+        if (snap === handed) return;
+        try { await o.save(snap.s.length ? await toPNG(snap) : null); handed = snap; }
+        catch (e) { if (o.say) o.say("손글씨를 저장하지 못했어: " + ((e && e.message) || e)); }
       });
-      // Keys stay here while the page is open (Ctrl+N and the like must not reach the memo behind).
-      function onKey(e) {
-        if (e.target && e.target.closest && e.target.closest("#ask")) return; // the "close without saving?" question
-        e.stopPropagation();
-        const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
-        if (mod && key === "z") { e.preventDefault(); goTo(e.shiftKey ? at + 1 : at - 1); }
-        else if (mod && key === "y") { e.preventDefault(); goTo(at + 1); }
-        else if (e.key === "Escape") { e.preventDefault(); cancel(); }
-        else if (mod && (key === "s" || e.key === "Enter")) { e.preventDefault(); done(); }
-        else if (mod) e.preventDefault();
-      }
-      document.addEventListener("keydown", onKey, true);
-
-      renderBar();
-      hint();
-      resize(); // right away: the size observer only reports once the page is next drawn
+      return chain;
+    }
+    function saveSoon() { clearTimeout(saveTimer); if (inl && !closed) saveTimer = setTimeout(hand, 4000); }
+    function end(why, info) {
+      if (!inl || closed) return chain;
+      if (drawing) { finish(); if (closed) return chain; } // (a tap ends it from inside finish)
+      closed = true;
+      teardown();
+      bar.remove();
+      surface.classList.remove("inking");
+      const saved = (why === "tap" || why === "unreadable" ? chain : hand()).then(() => { stage.remove(); });
+      o.closed(why, info || null, saved);
+      return saved;
+    }
+    on(bar, "click", (e) => {
+      const b = e.target.closest("button");
+      if (!b || b.disabled) return;
+      if (b.dataset.tool) { prefs.tool = b.dataset.tool; savePrefs(prefs); renderBar(); return; }
+      if (b.dataset.c != null) { prefs.col[prefs.tool] = +b.dataset.c; savePrefs(prefs); renderBar(); return; }
+      if (b.dataset.s != null) { prefs.sz[prefs.tool] = +b.dataset.s; savePrefs(prefs); renderBar(); return; }
+      if (b.dataset.em) { prefs.em = b.dataset.em; savePrefs(prefs); renderBar(); return; }
+      const a = b.dataset.a;
+      if (a === "undo") goTo(at - 1);
+      else if (a === "redo") goTo(at + 1);
+      else if (a === "paper") setPaper();
+      else if (a === "fit") { fit(); render(true); }
+      else if (a === "in" || a === "out") { zoomAt(z * (a === "in" ? 1.25 : 0.8), vw / 2, vh / 2); render(true); }
+      else if (a === "cancel") cancel();
+      else if (a === "big") end("big");
+      else if (a === "done") done();
     });
+    function onKey(e) {
+      if (e.target && e.target.closest && e.target.closest("#ask")) return; // the "close without saving?" question
+      const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
+      if (inl) { // in the memo, only the page's own keys: the app keeps its shortcuts
+        if (mod && (key === "z" || key === "y")) { e.preventDefault(); e.stopPropagation(); goTo(key === "y" || e.shiftKey ? at + 1 : at - 1); }
+        else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); end("done"); }
+        return;
+      }
+      // Full screen: keys stay here while the page is open (Ctrl+N and the like must not reach the memo behind).
+      e.stopPropagation();
+      if (mod && key === "z") { e.preventDefault(); goTo(e.shiftKey ? at + 1 : at - 1); }
+      else if (mod && key === "y") { e.preventDefault(); goTo(at + 1); }
+      else if (e.key === "Escape") { e.preventDefault(); cancel(); }
+      else if (mod && (key === "s" || e.key === "Enter")) { e.preventDefault(); done(); }
+      else if (mod) e.preventDefault();
+    }
+    on(document, "keydown", onKey, true);
+
+    renderBar();
+    hint();
+    if (!inl) {
+      resize(); // right away: the size observer only reports once the page is next drawn
+      return null;
+    }
+
+    // ---- in the memo ----
+    surface.classList.add("inking");
+    // A click beside the page (the memo's text, a button, the list of memos) is done with the page.
+    // Touches that the page keeps for itself make no click; those are told apart above.
+    on(document, "click", (e) => {
+      const t = e.target;
+      if (stage.contains(t) || bar.contains(t) || (t.closest && t.closest("#ask"))) return;
+      end(surface.contains(t) ? "outside" : "away");
+    }, true);
+    on(document, "visibilitychange", () => { if (document.hidden) hand(); });
+    on(window, "pagehide", hand);
+    const w0 = stage.clientWidth || 0;
+    if (w0 && o.height) visH = Math.max(visH, Math.ceil(o.height * W / w0));
+    if (w0 && o.start) {
+      const y = (o.start.clientY - stage.getBoundingClientRect().top) * W / w0; // the pen landed this far down
+      if (!pending) st.h = lengthFor(st.h, y);
+      visH = Math.max(visH, Math.ceil(y + ROOM));
+    }
+    if (!pending) visH = Math.min(visH, st.h);
+    if (pending) {
+      loaded = Promise.resolve(o.data).catch(() => null).then((data) => {
+        if (!data) { pending = false; end("unreadable"); return false; }
+        const mine = st.s; // written while it was on its way
+        let b = 0;
+        for (const s of mine) b = Math.max(b, box(s)[3]);
+        const base = { h: data.h, paper: data.paper, s: data.s };
+        pending = false;
+        hist = [base]; at = 0; st = base; handed = base;
+        if (mine.length) { hist.push({ h: lengthFor(base.h, b), paper: base.paper, s: base.s.concat(mine) }); at = 1; st = hist[1]; }
+        if (drawing && drawing.erase) drawing.base = st;
+        needPage = true;
+        if (!closed) { visH = Math.min(visH, st.h); grow(); sizedW = 0; resize(); renderBar(); if (mine.length) saveSoon(); }
+        return true;
+      });
+    }
+    resize();
+    if (o.start && w0) {
+      const e = o.start;
+      rect = stage.getBoundingClientRect();
+      if (e.pointerType === "pen" && !prefs.pen) { prefs.pen = true; savePrefs(prefs); }
+      capture(e.pointerId);
+      begin(e, e.pointerType === "touch");
+      if (drawing && !drawing.erase) drawing.first = true;
+    }
+    return { end };
   }
 
-  window.KeepsakeInk = { open, read };
+  window.KeepsakeInk = { open, inline, read };
 })();
