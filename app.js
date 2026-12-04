@@ -4932,7 +4932,9 @@
   // ---- drawing ----
   const clamp01 = (p) => Math.min(1, Math.max(0, p));
   const WIDTH = { // pressure → width factor
-    pen: (p) => 0.4 + 1.3 * Math.pow(clamp01(p), 0.7),  // 만년필: thin when light, broad when pressed
+    // 만년필: thin when light, broad when pressed. Most of the change is at the light end, where a
+    // pencil's pressure actually sits while writing (about 0.05–0.4), and it levels off above that.
+    pen: (p) => 0.2 + 1.5 * (1 - Math.exp(-3 * clamp01(p))) / (1 - Math.exp(-3)),
     ball: (p) => 0.85 + 0.3 * clamp01(p),                // 볼펜: almost the same width throughout
     pencil: (p) => 0.8 + 0.35 * clamp01(p),              // 연필: thin, a little wider (and darker) when pressed
   };
@@ -4952,48 +4954,51 @@
       g.stroke();
     }
   }
-  // Shading for 연필: see-through graphite, darker when pressed (the whole line, by its average pressure).
-  const pencilAlpha = (p, n) => { let t = 0; for (let i = 0; i < n; i++) t += clamp01(p[i * 3 + 2]); return 0.86 + 0.14 * (t / n); };
-  // ...and a soft paper tooth: the graphite is filled through a fine, smooth (not on/off) speckle that
-  // sits on the page, so the line looks drawn on paper while its edges stay clean. Same every time.
-  const TOOTH_PX = 96, TOOTH_SCALE = 0.5;
-  const toothNoise = (() => {
+  // 연필: graphite that catches on the tooth of the paper. The line is filled through a fine, sharp
+  // speckle: mostly solid, with small specks where the paper shows through, drawn out a little along
+  // one diagonal like paper fibres. Pressing harder fills in more of the specks and darkens the line
+  // (the whole line, by its average pressure). The speckle sits on the page and is the same every time.
+  const pencilPressure = (p, n) => { let t = 0; for (let i = 0; i < n; i++) t += clamp01(p[i * 3 + 2]); return t / n; };
+  const GRAIN = [0.66, 0.78, 0.87, 0.94], GRAIN_GAP = 0.22, GRAIN_PX = 128; // share of solid graphite per level; how much shows in a speck
+  const grainLevel = (avg) => (avg < 0.18 ? 0 : avg < 0.38 ? 1 : avg < 0.62 ? 2 : 3);
+  const grainNoise = (() => {
     let a = 0x70656e63; // mulberry32
     const rnd = () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-    const N = TOOTH_PX, white = new Float32Array(N * N), out = new Float32Array(N * N);
-    for (let i = 0; i < white.length; i++) white[i] = rnd();
+    const N = GRAIN_PX, n = N * N, white = new Float32Array(n), out = new Float32Array(n);
+    for (let i = 0; i < n; i++) white[i] = rnd();
     const at = (x, y) => white[((y + N) % N) * N + ((x + N) % N)];
-    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-      // soft clumps, stretched a little along one diagonal like strokes across paper fibres
-      out[y * N + x] = (at(x, y) * 2 + at(x + 1, y) + at(x - 1, y) + at(x, y + 1) + at(x, y - 1) + at(x + 1, y - 1) * 1.5 + at(x - 1, y + 1) * 1.5) / 9;
-    }
-    let lo = Infinity, hi = -Infinity;
-    for (const v of out) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
-    for (let i = 0; i < out.length; i++) out[i] = (out[i] - lo) / (hi - lo || 1);
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) out[y * N + x] = at(x, y) * 0.7 + (at(x + 1, y) + at(x - 1, y)) * 0.15; // specks a little longer than tall
+    // Spread the values evenly over 0..1, so a level's number is exactly the share that is solid.
+    const order = Array.from(out.keys()).sort((i, j) => out[i] - out[j]);
+    order.forEach((i, r) => { out[i] = r / n; });
     return out;
   })();
-  const toothTiles = new Map(), toothPatterns = new WeakMap();
-  function tooth(g, color) {
-    let per = toothPatterns.get(g);
-    if (!per) toothPatterns.set(g, (per = new Map()));
-    let pat = per.get(color);
+  const grainTiles = new Map(), grainPatterns = new WeakMap();
+  function grain(g, color, level) {
+    let per = grainPatterns.get(g);
+    if (!per) grainPatterns.set(g, (per = new Map()));
+    const key = color + level;
+    let pat = per.get(key);
     if (pat) return pat;
-    let tile = toothTiles.get(color);
+    let tile = grainTiles.get(key);
     if (!tile) {
       tile = document.createElement("canvas");
-      tile.width = tile.height = TOOTH_PX;
-      const tg = tile.getContext("2d"), img = tg.createImageData(TOOTH_PX, TOOTH_PX);
+      tile.width = tile.height = GRAIN_PX;
+      const tg = tile.getContext("2d"), img = tg.createImageData(GRAIN_PX, GRAIN_PX);
       const r = parseInt(color.slice(1, 3), 16), gr = parseInt(color.slice(3, 5), 16), b = parseInt(color.slice(5, 7), 16);
-      for (let i = 0; i < toothNoise.length; i++) {
+      const c = GRAIN[level], soft = 0.06; // a narrow ramp at the rim of each speck, so it isn't a hard square
+      for (let i = 0; i < grainNoise.length; i++) {
+        const solid = clamp01((c + soft - grainNoise[i]) / (2 * soft));
         img.data[i * 4] = r; img.data[i * 4 + 1] = gr; img.data[i * 4 + 2] = b;
-        img.data[i * 4 + 3] = Math.round(255 * (0.72 + 0.28 * Math.pow(toothNoise[i], 0.7)));
+        img.data[i * 4 + 3] = Math.round(255 * (GRAIN_GAP + (1 - GRAIN_GAP) * solid));
       }
       tg.putImageData(img, 0, 0);
-      toothTiles.set(color, tile);
+      grainTiles.set(key, tile);
     }
     pat = g.createPattern(tile, "repeat");
-    try { pat.setTransform(new DOMMatrix([TOOTH_SCALE, 0, 0, TOOTH_SCALE, 0, 0])); } catch (e) {}
-    per.set(color, pat);
+    // One speck is about 0.75 × 0.5 page units, lying along a diagonal.
+    try { pat.setTransform(new DOMMatrix().rotate(-32).scale(0.75, 0.5)); } catch (e) {}
+    per.set(key, pat);
     return pat;
   }
   // A pen, ballpoint or pencil line is one filled outline: its two edges run alongside the points at
@@ -5034,8 +5039,8 @@
     const wf = WIDTH[s.t] || WIDTH.pen;
     let rad = [];
     for (let i = 0; i < n; i++) rad.push(Math.max(0.35, s.w * wf(p[i * 3 + 2]) / 2));
-    // No sudden jumps in width. The 만년필 swells and thins gradually, the way ink does.
-    for (let pass = pen ? 6 : 1; pass > 0; pass--) {
+    // No sudden jumps in width (kept light, so the width still follows the hand closely).
+    for (let pass = pen ? 2 : 1; pass > 0; pass--) {
       const b = rad.slice();
       for (let i = 0; i < n; i++) b[i] = (rad[Math.max(0, i - 1)] + 2 * rad[i] + rad[Math.min(n - 1, i + 1)]) / 4;
       rad = b;
@@ -5045,18 +5050,18 @@
     if (pen && n > 2) {
       const cum = [0];
       for (let i = 1; i < n; i++) cum.push(cum[i - 1] + Math.hypot(p[i * 3] - p[i * 3 - 3], p[i * 3 + 1] - p[i * 3 - 2]));
-      const total = cum[n - 1], tip = Math.min(s.w * 3.5, total * 0.4), ease = (t) => t * (2 - t);
+      const total = cum[n - 1], tip = Math.min(s.w * 3.5, total * 0.4), nib = Math.min(s.w * 1.5, total * 0.25), ease = (t) => t * (2 - t);
       if (tip > 0.5) {
         for (let i = 0; i < n; i++) {
           let f = 1;
-          if (cum[i] < tip) f *= 0.55 + 0.45 * ease(cum[i] / tip);
+          if (cum[i] < nib) f *= 0.75 + 0.25 * ease(cum[i] / nib);
           if (!s.live && total - cum[i] < tip) f *= 0.3 + 0.7 * ease((total - cum[i]) / tip);
           rad[i] = Math.max(0.3, rad[i] * f);
         }
       }
     }
     g.save();
-    if (s.t === "pencil") { g.globalAlpha = pencilAlpha(p, n); g.fillStyle = tooth(g, s.c); g.imageSmoothingEnabled = true; }
+    if (s.t === "pencil") { const avg = pencilPressure(p, n); g.globalAlpha = 0.86 + 0.14 * avg; g.fillStyle = grain(g, s.c, grainLevel(avg)); g.imageSmoothingEnabled = true; }
     g.beginPath();
     if (n === 1) g.arc(p[0], p[1], rad[0], 0, Math.PI * 2);
     else {
@@ -5361,8 +5366,25 @@
         drawStroke(lg, drawing.s, drawing.pred);
       }
       const frame = () => { if (!frameReq) frameReq = requestAnimationFrame(drawLive); };
+      // While writing, the line is drawn the moment the pen moves instead of on the next screen
+      // refresh (unless it was drawn a moment ago: then the refresh will do).
+      let drawnAt = 0, predTimer = 0;
+      function drawNow() {
+        const now = performance.now();
+        if (now - drawnAt < 5) { frame(); return; }
+        drawnAt = now;
+        if (frameReq) { cancelAnimationFrame(frameReq); frameReq = 0; }
+        drawLive();
+      }
       function addPoint(ev) {
         const p0 = toPage(ev), d = drawing;
+        // How fast the pen is going (page units per millisecond), for guessing where it is by now.
+        const t = ev.timeStamp || 0;
+        if (d.t != null && t > d.t) {
+          const k = 1 / (t - d.t), vx = (p0.x - d.x) * k, vy = (p0.y - d.y) * k;
+          d.vx = d.vx == null ? vx : d.vx * 0.5 + vx * 0.5; d.vy = d.vy == null ? vy : d.vy * 0.5 + vy * 0.5;
+        }
+        if (d.t == null || t > d.t) { d.t = t; d.x = p0.x; d.y = p0.y; }
         let p = ev.pointerType === "pen" ? ev.pressure : 0.5;
         if (!(p > 0)) p = d.lastP == null ? 0.5 : d.lastP;
         if (d.lastP != null) p = d.lastP * 0.35 + p * 0.65; // smooth out jumps in pressure
@@ -5527,7 +5549,21 @@
         const pr = typeof e.getPredictedEvents === "function" ? e.getPredictedEvents() : [];
         drawing.pred = null;
         if (pr.length) { const p = toPage(pr[pr.length - 1]); drawing.pred = [p.x, p.y, drawing.lastP == null ? 0.5 : drawing.lastP]; }
-        frame();
+        else if (e.pointerType === "pen" && drawing.vx != null) {
+          // The screen shows the pen a little late. Where the browser gives no forecast of its own,
+          // the tip is drawn a few milliseconds ahead along the way the pen is going (never far, and
+          // only on screen: the stored line is what was really written).
+          let dx = drawing.vx * 14, dy = drawing.vy * 14;
+          const m = Math.hypot(dx, dy), cap = 16 / z, a = drawing.s.pts, n = a.length;
+          if (n && m > 0.5 / z) {
+            if (m > cap) { dx *= cap / m; dy *= cap / m; }
+            drawing.pred = [a[n - 3] + dx, a[n - 2] + dy, drawing.lastP == null ? 0.5 : drawing.lastP];
+          }
+        }
+        // A guess goes stale when the pen stops: drop it if nothing new comes.
+        clearTimeout(predTimer);
+        if (drawing.pred) predTimer = setTimeout(() => { if (drawing && drawing.pred) { drawing.pred = null; frame(); } }, 60);
+        drawNow();
       });
       const up = (e) => {
         if (palms.delete(e.pointerId)) return;
